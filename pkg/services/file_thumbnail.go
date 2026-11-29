@@ -49,7 +49,7 @@ func thumbLockFor(fileID string) *sync.Mutex {
 // ShareFileThumbnail validates the share link then serves the thumbnail via
 // the same cached pipeline as owned files.
 func (e *extendedService) ShareFileThumbnail(w http.ResponseWriter, r *http.Request, shareId, fileId string) {
-	share, err := e.api.validFileShare(r, shareId)
+	share, err := e.api.validFileShare(r, shareId, r.URL.Query().Get("shareToken"))
 	if err != nil {
 		if errors.Is(err, ErrEmptyAuth) {
 			w.Header().Set("WWW-Authenticate", `Basic realm="Restricted"`)

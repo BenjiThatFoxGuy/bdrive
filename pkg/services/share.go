@@ -213,25 +213,30 @@ func (a *apiService) SharesGetById(ctx context.Context, params api.SharesGetById
 	return res, nil
 }
 
-func (a *apiService) SharesUnlock(ctx context.Context, req *api.ShareUnlock, params api.SharesUnlockParams) error {
+func (a *apiService) SharesUnlock(ctx context.Context, req *api.ShareUnlock, params api.SharesUnlockParams) (*api.ShareAccess, error) {
 	share, err := a.shareGetById(params.ID)
 	if err != nil {
-		return err
+		return nil, err
 	}
 
 	if share.Password == nil {
-		return &apiError{err: ErrInvalidPassword, code: http.StatusForbidden}
+		return nil, &apiError{err: ErrInvalidPassword, code: http.StatusForbidden}
 	}
 
 	if err := bcrypt.CompareHashAndPassword([]byte(*share.Password), []byte(req.Password)); err != nil {
-		return &apiError{err: ErrInvalidPassword, code: http.StatusForbidden}
+		return nil, &apiError{err: ErrInvalidPassword, code: http.StatusForbidden}
 	}
-	return nil
+
+	// The password is never sent to the browser again. The signed token is what
+	// share media URLs carry, so imgproxy and plain browser requests can reach
+	// the file without a Basic Authorization header.
+	token := issueShareToken(a.cnf.JWT.Secret, share.ID, time.Now().UTC())
+	return &api.ShareAccess{Token: token, ExpiresIn: int(shareTokenTTL.Seconds())}, nil
 }
 
 func (a *apiService) SharesListFiles(ctx context.Context, params api.SharesListFilesParams) (*api.FileList, error) {
 	c := ctx.(*appcontext.Context)
-	share, err := a.validFileShare(c.Request, params.ID)
+	share, err := a.validFileShare(c.Request, params.ID, params.ShareToken.Or(""))
 	if err != nil {
 		return nil, err
 	}
@@ -260,29 +265,46 @@ func (a *apiService) SharesListFiles(ctx context.Context, params api.SharesListF
 	}
 
 }
-func (a *apiService) validFileShare(r *http.Request, id string) (*fileShare, error) {
+// shareCacheTTL bounds how long a share lookup is cached. ExpiresAt is always
+// re-checked against the current time in validFileShare, so a cached share
+// stops working the moment its expiry passes.
+const shareCacheTTL = 5 * time.Minute
 
-	share, err := cache.FetchArg(r.Context(), a.cache, cache.KeyShare(id), 0, a.shareGetById, id)
+// validFileShare authorizes a share request. Password-protected shares accept
+// either the legacy Basic header (API clients) or a signed token in the URL
+// (browsers, imgproxy and zip form submissions, none of which can set headers).
+func (a *apiService) validFileShare(r *http.Request, id, token string) (*fileShare, error) {
+	share, err := cache.FetchArg(r.Context(), a.cache, cache.KeyShare(id), shareCacheTTL, a.shareGetById, id)
 
 	if err != nil {
 		return nil, &apiError{err: err}
 	}
 
+	if share.ExpiresAt != nil && !share.ExpiresAt.After(time.Now().UTC()) {
+		return nil, &apiError{err: ErrShareExpired, code: http.StatusNotFound}
+	}
+
 	if share.Password != nil {
+		if token != "" && verifyShareToken(a.cnf.JWT.Secret, token, share.ID, time.Now().UTC()) {
+			return share, nil
+		}
 		authHeader := r.Header.Get("Authorization")
 		if authHeader == "" {
 			return nil, &apiError{err: ErrEmptyAuth, code: http.StatusUnauthorized}
 		}
-		bytes, err := base64.StdEncoding.DecodeString(strings.TrimPrefix(authHeader, "Basic "))
+		encoded := strings.TrimPrefix(authHeader, "Basic ")
+		bytes, err := base64.StdEncoding.DecodeString(encoded)
 		if err != nil {
-			return nil, &apiError{err: err}
+			return nil, &apiError{err: err, code: http.StatusUnauthorized}
 		}
-		password := strings.Split(string(bytes), ":")[1]
+		_, password, ok := strings.Cut(string(bytes), ":")
+		if !ok {
+			return nil, &apiError{err: ErrEmptyAuth, code: http.StatusUnauthorized}
+		}
 
 		if err := bcrypt.CompareHashAndPassword([]byte(*share.Password), []byte(password)); err != nil {
 			return nil, &apiError{err: ErrInvalidPassword, code: http.StatusUnauthorized}
 		}
-
 	}
 	return share, nil
 }

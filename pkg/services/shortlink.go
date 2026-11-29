@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"time"
 
 	"github.com/tgdrive/teldrive/internal/api"
 	"github.com/tgdrive/teldrive/internal/cache"
@@ -55,6 +56,12 @@ type ShortlinkResolver interface {
 // block/always pair applies, now targeting the zip stream instead of a raw
 // file.
 func decide(share *fileShare, isBrowser bool) ShortlinkAction {
+	// A password-protected share cannot be handed out as raw bytes: a direct
+	// link has no way to carry the password (or to prompt for it), so every
+	// visitor must land in the viewer and unlock there first.
+	if share.Password != nil {
+		return ShortlinkViewer
+	}
 	directTarget := ShortlinkDirect
 	if share.Type == api.FileShareInfoTypeFolder {
 		if !share.AllowZipDownload {
@@ -82,12 +89,15 @@ func decide(share *fileShare, isBrowser bool) ShortlinkAction {
 // unknown or expired code so callers can fall through to their normal
 // behavior instead of erroring.
 func (a *apiService) ResolveShortlink(ctx context.Context, code, userAgent string) (*ShortlinkResolution, error) {
-	share, err := cache.FetchArg(ctx, a.cache, cache.KeyShare(code), 0, a.shareGetByCode, code)
+	share, err := cache.FetchArg(ctx, a.cache, cache.KeyShare(code), shareCacheTTL, a.shareGetByCode, code)
 	if err != nil {
 		if errors.Is(err, ErrShareNotFound) || errors.Is(err, ErrShareExpired) {
 			return &ShortlinkResolution{Action: ShortlinkNotFound}, nil
 		}
 		return nil, err
+	}
+	if share.ExpiresAt != nil && !share.ExpiresAt.After(time.Now().UTC()) {
+		return &ShortlinkResolution{Action: ShortlinkNotFound}, nil
 	}
 
 	action := decide(share, uaclass.LooksLikeBrowser(userAgent))
