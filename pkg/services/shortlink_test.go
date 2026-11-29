@@ -25,6 +25,19 @@ func TestDecide(t *testing.T) {
 		}
 	}
 
+	password := "secret"
+	protectedShare := func(kind api.FileShareInfoType, always, block, allowZip bool) *fileShare {
+		return &fileShare{
+			FileShare: models.FileShare{
+				Password:         &password,
+				AlwaysDirectLink: always,
+				BlockDirectLink:  block,
+				AllowZipDownload: allowZip,
+			},
+			Type: kind,
+		}
+	}
+
 	cases := []struct {
 		name    string
 		share   *fileShare
@@ -58,6 +71,11 @@ func TestDecide(t *testing.T) {
 		// folder shares: zip allowed + always -> zip for everyone, including browsers
 		{"folder/zip-on/always/browser", folderShareOf(true, false, true), true, ShortlinkZip},
 		{"folder/zip-on/always/non-browser", folderShareOf(true, false, true), false, ShortlinkZip},
+
+		// password-protected shares always land in the viewer: a direct link
+		// cannot carry the password or prompt for it.
+		{"file/protected/always", protectedShare(api.FileShareInfoTypeFile, true, false, false), false, ShortlinkViewer},
+		{"folder/protected/zip-always", protectedShare(api.FileShareInfoTypeFolder, true, false, true), false, ShortlinkViewer},
 	}
 
 	for _, tc := range cases {

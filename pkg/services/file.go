@@ -1192,7 +1192,7 @@ func (a *apiService) SharesDownloadZip(ctx context.Context, req *api.FileZipDown
 	}
 
 	c := ctx.(*appcontext.Context)
-	share, err := a.validFileShare(c.Request, params.ID)
+	share, err := a.validFileShare(c.Request, params.ID, params.ShareToken.Or(""))
 	if err != nil {
 		// Let the browser put up its own password prompt, the same way a
 		// single-file share download does. The UI submits this request as a form
@@ -1254,7 +1254,7 @@ func (a *apiService) SharesDownloadZipDirect(ctx context.Context, params api.Sha
 	}
 
 	c := ctx.(*appcontext.Context)
-	share, err := a.validFileShare(c.Request, params.ID)
+	share, err := a.validFileShare(c.Request, params.ID, params.ShareToken.Or(""))
 	if err != nil {
 		if errors.Is(err, ErrEmptyAuth) {
 			c.Writer.Header().Set("WWW-Authenticate", `Basic realm="Restricted"`)
@@ -2218,7 +2218,7 @@ func (e *extendedService) servePSDAsPNG(w http.ResponseWriter, r *http.Request, 
 }
 
 func (e *extendedService) SharesStream(w http.ResponseWriter, r *http.Request, shareId, fileId string) {
-	share, err := e.api.validFileShare(r, shareId)
+	share, err := e.api.validFileShare(r, shareId, r.URL.Query().Get("shareToken"))
 	if err != nil && errors.Is(err, ErrEmptyAuth) {
 		w.Header().Set("WWW-Authenticate", `Basic realm="Restricted"`)
 		http.Error(w, "Unauthorized", http.StatusUnauthorized)
