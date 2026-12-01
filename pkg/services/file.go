@@ -122,22 +122,7 @@ func blockHashesCover(uploads []models.Upload, parts []api.Part) bool {
 // a file that actually owns its Telegram parts rather than chaining through
 // another reference. Folders are excluded: they carry no content to share.
 func (a *apiService) FindDeduplicateFile(ctx context.Context, userId int64, fileHash string) (*models.File, error) {
-	if fileHash == "" {
-		return nil, nil // No hash provided, no dedup check
-	}
-
-	var file models.File
-	if err := a.db.Where(
-		"user_id = ? AND hash = ? AND encrypted = false AND status = 'active' AND type = 'file'",
-		userId, fileHash,
-	).Order("referenced_file_id IS NOT NULL, created_at ASC"). // Prefer a canonical, oldest first
-									First(&file).Error; err != nil {
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return nil, nil // No duplicate found
-		}
-		return nil, err
-	}
-	return &file, nil
+	return a.findReadableDuplicate(ctx, a.db, userId, fileHash, "")
 }
 
 // GetDeduplicationReferences finds all files that share the same hash with a given file
@@ -556,26 +541,21 @@ func (a *apiService) FilesCreate(ctx context.Context, fileIn *api.File) (*api.Fi
 
 	// Use transaction to ensure dedup check + file creation + upload cleanup are atomic
 	err = a.db.Transaction(func(tx *gorm.DB) error {
-		// Check for deduplication inside the transaction to prevent race conditions
-		// when concurrent uploads of the same content arrive simultaneously.
-		// Uses raw query with FOR UPDATE to lock the canonical row, serializing
-		// concurrent dedup checks for the same hash.
 		if !fileDB.IsEncrypted() && fileDB.Hash != nil && *fileDB.Hash != "" && fileDB.Type == string(api.FileTypeFile) {
-			var existingFile models.File
-			if err := tx.Raw(`
-				SELECT * FROM teldrive.files
-				WHERE user_id = ? AND hash = ? AND status = 'active' AND encrypted = false
-				ORDER BY created_at ASC
-				LIMIT 1
-				FOR UPDATE SKIP LOCKED
-			`, userId, *fileDB.Hash).Scan(&existingFile).Error; err == nil && existingFile.ID != "" {
-				// Found a duplicate: reference the canonical file's Telegram data
-				fileDB.ReferencedFileId = utils.Ptr(existingFile.ID)
-				fileDB.Parts = existingFile.Parts
-				fileDB.ChannelId = existingFile.ChannelId
+			// Exclude the destination row: an upsert must never reference itself
+			// or replace its fresh payload with the old, possibly corrupt one.
+			query := tx.Clauses(clause.Locking{Strength: "UPDATE", Options: "SKIP LOCKED"}).
+				Where("NOT (name = ? AND parent_id IS NOT DISTINCT FROM ?)", fileDB.Name, fileDB.ParentId)
+			existing, err := a.findReadableDuplicate(ctx, query, userId, *fileDB.Hash, "")
+			if err != nil {
+				return err
+			}
+			if existing != nil {
+				fileDB.ReferencedFileId = utils.Ptr(existing.ID)
+				fileDB.Parts = existing.Parts
+				fileDB.ChannelId = existing.ChannelId
 			}
 		}
-
 		//For some reason, gorm conflict clauses are not working with partial index so using raw query
 		if err := database.RetryTransientLock(ctx, database.DefaultLockRetryAttempts, func() error {
 			return tx.Raw(`
@@ -1731,13 +1711,15 @@ func (a *apiService) FilesUpdate(ctx context.Context, req *api.FileUpdate, param
 
 			// DEDUP CHECK: After updating content with new hash, check if it matches another file's hash
 			// If it does, we might be re-deduplicating with a different file (less common but possible)
-			existingFile, err := a.FindDeduplicateFile(ctx, currentFile.UserId, treeHash)
+			existingFile, err := a.findReadableDuplicate(ctx, tx, currentFile.UserId, treeHash, currentFile.ID)
 			if err != nil {
 				logging.FromContext(ctx).Error("dedup check on update failed", zap.Error(err))
 			}
 			if existingFile != nil && existingFile.ID != currentFile.ID {
 				// Found a duplicate with new hash: point this file to the canonical copy
 				updateDb.ReferencedFileId = utils.Ptr(existingFile.ID)
+				updateDb.Parts = existingFile.Parts
+				updateDb.ChannelId = existingFile.ChannelId
 				clearReference = false
 			}
 		}

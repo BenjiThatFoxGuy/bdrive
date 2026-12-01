@@ -43,6 +43,9 @@ type apiService struct {
 	events         events.EventBroadcaster
 	channelManager *tgc.ChannelManager
 	dedup          *dedupManager
+	// lookupFileParts overrides only the Telegram transport for payload checks.
+	// nil uses the uncached production lookup.
+	lookupFileParts func(context.Context, *models.File) ([]types.Part, error)
 	// zipSlots caps how many archives stream at once. nil when the limit is
 	// disabled.
 	zipSlots chan struct{}
