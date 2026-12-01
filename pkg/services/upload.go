@@ -57,10 +57,16 @@ func (a *apiService) UploadsPartsById(ctx context.Context, params api.UploadsPar
 		Find(&parts).Error; err != nil {
 		return nil, &apiError{err: err}
 	}
+	hadLiveParts := len(parts) > 0
+	checked, err := a.checkedUploadParts(ctx, parts)
+	if err != nil {
+		return nil, &apiError{err: err}
+	}
+	parts = checked
 	// A completed session has its upload rows deleted. If the client replayed
 	// the upload after losing a response, restore the committed parts so it
 	// can resume instead of pushing the same bytes to Telegram again.
-	if len(parts) == 0 {
+	if !hadLiveParts {
 		restored, err := a.restoreCommittedParts(ctx, userId, params.ID)
 		if err != nil {
 			return nil, &apiError{err: err}
@@ -211,15 +217,26 @@ func (a *apiService) UploadsUpload(ctx context.Context, req *api.UploadsUploadRe
 		return nil, &apiError{err: err}
 	}
 	staleSession := false
+	expectedSize := params.ContentLength
+	if params.Encrypted.Value {
+		expectedSize = crypt.EncryptedSize(expectedSize)
+	}
 	for _, part := range liveParts {
 		if part.PartNo != params.PartNo {
 			continue
 		}
 		// A size mismatch means the session id was reused for different
 		// content, so the old part must not be returned as this one.
-		if part.Size == params.ContentLength {
-			logger.Debug("upload.replay.part_exists", zap.Int("part_id", part.PartId))
-			return replayUploadPart(part), nil
+		if part.Size == expectedSize && part.Encrypted == params.Encrypted.Value {
+			checked, err := a.checkedUploadParts(ctx, []models.Upload{part})
+			if err != nil {
+				return nil, &apiError{err: err}
+			}
+			if len(checked) > 0 {
+				logger.Debug("upload.replay.part_exists", zap.Int("part_id", part.PartId))
+				return replayUploadPart(part), nil
+			}
+			break // Confirmed lost: accept fresh bytes instead of replaying.
 		}
 		staleSession = true
 		break
@@ -239,7 +256,7 @@ func (a *apiService) UploadsUpload(ctx context.Context, req *api.UploadsUploadRe
 			return nil, &apiError{err: err}
 		}
 		for _, part := range restored {
-			if part.PartNo == params.PartNo && part.Size == params.ContentLength {
+			if part.PartNo == params.PartNo && part.Size == expectedSize && part.Encrypted == params.Encrypted.Value {
 				logger.Debug("upload.replay.committed_part", zap.Int("part_id", part.PartId))
 				return replayUploadPart(part), nil
 			}

@@ -23,6 +23,7 @@ import (
 	"github.com/tgdrive/teldrive/internal/auth"
 	"github.com/tgdrive/teldrive/internal/cache"
 	"github.com/tgdrive/teldrive/internal/category"
+	"github.com/tgdrive/teldrive/internal/crypt"
 	"github.com/tgdrive/teldrive/internal/database"
 	"github.com/tgdrive/teldrive/internal/events"
 	"github.com/tgdrive/teldrive/internal/filecache"
@@ -122,22 +123,7 @@ func blockHashesCover(uploads []models.Upload, parts []api.Part) bool {
 // a file that actually owns its Telegram parts rather than chaining through
 // another reference. Folders are excluded: they carry no content to share.
 func (a *apiService) FindDeduplicateFile(ctx context.Context, userId int64, fileHash string) (*models.File, error) {
-	if fileHash == "" {
-		return nil, nil // No hash provided, no dedup check
-	}
-
-	var file models.File
-	if err := a.db.Where(
-		"user_id = ? AND hash = ? AND encrypted = false AND status = 'active' AND type = 'file'",
-		userId, fileHash,
-	).Order("referenced_file_id IS NOT NULL, created_at ASC"). // Prefer a canonical, oldest first
-									First(&file).Error; err != nil {
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return nil, nil // No duplicate found
-		}
-		return nil, err
-	}
-	return &file, nil
+	return a.findReadableDuplicate(ctx, a.db, userId, fileHash, "")
 }
 
 // GetDeduplicationReferences finds all files that share the same hash with a given file
@@ -556,26 +542,21 @@ func (a *apiService) FilesCreate(ctx context.Context, fileIn *api.File) (*api.Fi
 
 	// Use transaction to ensure dedup check + file creation + upload cleanup are atomic
 	err = a.db.Transaction(func(tx *gorm.DB) error {
-		// Check for deduplication inside the transaction to prevent race conditions
-		// when concurrent uploads of the same content arrive simultaneously.
-		// Uses raw query with FOR UPDATE to lock the canonical row, serializing
-		// concurrent dedup checks for the same hash.
 		if !fileDB.IsEncrypted() && fileDB.Hash != nil && *fileDB.Hash != "" && fileDB.Type == string(api.FileTypeFile) {
-			var existingFile models.File
-			if err := tx.Raw(`
-				SELECT * FROM teldrive.files
-				WHERE user_id = ? AND hash = ? AND status = 'active' AND encrypted = false
-				ORDER BY created_at ASC
-				LIMIT 1
-				FOR UPDATE SKIP LOCKED
-			`, userId, *fileDB.Hash).Scan(&existingFile).Error; err == nil && existingFile.ID != "" {
-				// Found a duplicate: reference the canonical file's Telegram data
-				fileDB.ReferencedFileId = utils.Ptr(existingFile.ID)
-				fileDB.Parts = existingFile.Parts
-				fileDB.ChannelId = existingFile.ChannelId
+			// Exclude the destination row: an upsert must never reference itself
+			// or replace its fresh payload with the old, possibly corrupt one.
+			query := tx.Clauses(clause.Locking{Strength: "UPDATE", Options: "SKIP LOCKED"}).
+				Where("NOT (name = ? AND parent_id IS NOT DISTINCT FROM ?)", fileDB.Name, fileDB.ParentId)
+			existing, err := a.findReadableDuplicate(ctx, query, userId, *fileDB.Hash, "")
+			if err != nil {
+				return err
+			}
+			if existing != nil {
+				fileDB.ReferencedFileId = utils.Ptr(existing.ID)
+				fileDB.Parts = existing.Parts
+				fileDB.ChannelId = existing.ChannelId
 			}
 		}
-
 		//For some reason, gorm conflict clauses are not working with partial index so using raw query
 		if err := database.RetryTransientLock(ctx, database.DefaultLockRetryAttempts, func() error {
 			return tx.Raw(`
@@ -609,6 +590,14 @@ func (a *apiService) FilesCreate(ctx context.Context, fileIn *api.File) (*api.Fi
 			return err
 		}
 
+		// An upsert can repair an existing file without changing its ID.
+		// Drop its old thumbnail atomically with the replacement payload.
+		if fileDB.Type == string(api.FileTypeFile) {
+			if err := tx.Where("file_id = ?", fileDB.ID).Delete(&models.Thumbnail{}).Error; err != nil {
+				return err
+			}
+		}
+
 		// Snapshot the session before dropping its rows, so a replay of the
 		// same session can be answered without a second Telegram upload.
 		// This runs inside the file-creation transaction, so a failed create
@@ -629,6 +618,11 @@ func (a *apiService) FilesCreate(ctx context.Context, fileIn *api.File) (*api.Fi
 		return nil, &apiError{err: err}
 	}
 
+	if fileDB.Type == string(api.FileTypeFile) {
+		a.cache.Delete(ctx, cache.KeyFile(fileDB.ID), cache.KeyFileMessages(fileDB.ID))
+		a.cache.DeletePattern(ctx, cache.KeyFileLocationPattern(fileDB.ID))
+		a.fileCache.Delete(fileDB.ID)
+	}
 	if fileDB.ParentId != nil {
 		parentID = fileDB.ParentId
 	}
@@ -1650,13 +1644,37 @@ func (a *apiService) FilesUpdate(ctx context.Context, req *api.FileUpdate, param
 		if err := a.db.Where("upload_id = ? AND user_id = ?", uploadId, userId).Order("part_no").Find(&uploads).Error; err != nil {
 			return nil, &apiError{err: err}
 		}
+		if len(uploads) == 0 && (!req.Size.IsSet() || req.Size.Value > 0) {
+			committed, err := a.committedUploadFile(ctx, userId, uploadId)
+			if err != nil {
+				return nil, &apiError{err: err}
+			}
+			if committed != nil && committed.ID == params.ID && (!req.Size.IsSet() || (committed.Size != nil && *committed.Size == req.Size.Value)) {
+				return mapper.ToFileOut(*committed), nil
+			}
+			return nil, &apiError{err: errors.New("upload session has no parts; upload may still be in progress"), code: 409}
+		}
 		var totalSize int64
-		for _, u := range uploads {
+		for i, u := range uploads {
+			if u.PartNo != i+1 || u.PartId <= 0 || u.Size <= 0 {
+				return nil, &apiError{err: errors.New("upload session is incomplete or invalid"), code: 409}
+			}
+			partSize := u.Size
+			if u.Encrypted {
+				var err error
+				partSize, err = crypt.DecryptedSize(u.Size)
+				if err != nil || partSize <= 0 {
+					return nil, &apiError{err: models.ErrInvalidFile, code: 409}
+				}
+			}
 			req.Parts = append(req.Parts, api.Part{
 				ID:   u.PartId,
 				Salt: api.NewOptString(u.Salt),
 			})
-			totalSize += u.Size
+			totalSize += partSize
+		}
+		if req.Size.IsSet() && req.Size.Value > 0 && req.Size.Value != totalSize {
+			return nil, &apiError{err: errors.New("upload size mismatch"), code: 409}
 		}
 		if req.Size.Value == 0 {
 			req.Size.SetTo(totalSize)
@@ -1729,16 +1747,23 @@ func (a *apiService) FilesUpdate(ctx context.Context, req *api.FileUpdate, param
 			treeHash := hash.SumToHex(hash.ComputeTreeHash(allBlockHashes))
 			updateDb.Hash = &treeHash
 
-			// DEDUP CHECK: After updating content with new hash, check if it matches another file's hash
-			// If it does, we might be re-deduplicating with a different file (less common but possible)
-			existingFile, err := a.FindDeduplicateFile(ctx, currentFile.UserId, treeHash)
-			if err != nil {
-				logging.FromContext(ctx).Error("dedup check on update failed", zap.Error(err))
+			encrypted := currentFile.IsEncrypted()
+			if updateDb.Encrypted != nil {
+				encrypted = updateDb.IsEncrypted()
 			}
-			if existingFile != nil && existingFile.ID != currentFile.ID {
-				// Found a duplicate with new hash: point this file to the canonical copy
-				updateDb.ReferencedFileId = utils.Ptr(existingFile.ID)
-				clearReference = false
+			// Encrypted uploads retain their own ciphertext and salts even
+			// when their plaintext hash matches an existing unencrypted file.
+			if !encrypted {
+				existingFile, err := a.findReadableDuplicate(ctx, tx, currentFile.UserId, treeHash, currentFile.ID)
+				if err != nil {
+					return err
+				}
+				if existingFile != nil {
+					updateDb.ReferencedFileId = utils.Ptr(existingFile.ID)
+					updateDb.Parts = existingFile.Parts
+					updateDb.ChannelId = existingFile.ChannelId
+					clearReference = false
+				}
 			}
 		}
 
@@ -1769,8 +1794,12 @@ func (a *apiService) FilesUpdate(ctx context.Context, req *api.FileUpdate, param
 			tx.Where("file_id = ?", params.ID).Delete(&models.Thumbnail{})
 		}
 
-		// Delete uploads after successful update
+		// Updates need the same replay snapshot as creates. Otherwise a lost
+		// PATCH response forces the next retry to reupload healthy content.
 		if uploadId != "" {
+			if err := recordUploadCommit(tx, userId, uploadId, params.ID, req.Size.Value, uploads); err != nil {
+				return err
+			}
 			if err := tx.Where("upload_id = ? AND user_id = ?", uploadId, userId).Delete(&models.Upload{}).Error; err != nil {
 				return err
 			}
@@ -1791,6 +1820,9 @@ func (a *apiService) FilesUpdate(ctx context.Context, req *api.FileUpdate, param
 		a.db.Where("file_id = ?", params.ID).Delete(&models.Thumbnail{})
 	}
 	a.cache.Delete(ctx, keys...)
+	if isContentUpdate {
+		a.fileCache.Delete(params.ID)
+	}
 
 	var parentID string
 	if file.ParentId != nil {

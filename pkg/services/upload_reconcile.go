@@ -68,7 +68,37 @@ func (a *apiService) committedUploadFile(ctx context.Context, userId int64, uplo
 		}
 		return nil, err
 	}
+	if err := a.checkFilePayload(ctx, &file); err != nil {
+		if errors.Is(err, models.ErrInvalidFile) {
+			return nil, a.discardUploadCommit(ctx, &commit)
+		}
+		return nil, err
+	}
 	return &file, nil
+}
+
+// discardUploadCommit forgets only the rejected snapshot and its replay rows.
+// Fresh replacement parts and the file catalogue entry must survive repair.
+func (a *apiService) discardUploadCommit(ctx context.Context, commit *models.UploadCommit) error {
+	return a.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		deleted := tx.Where("user_id = ? AND upload_id = ? AND file_id = ? AND created_at = ?",
+			commit.UserId, commit.UploadId, commit.FileId, commit.CreatedAt).Delete(&models.UploadCommit{})
+		if deleted.Error != nil {
+			return deleted.Error
+		}
+		if deleted.RowsAffected == 0 {
+			return nil // A concurrent replacement already recorded a newer commit.
+		}
+		ids := make([]int, 0, len(commit.Parts))
+		for _, part := range commit.Parts {
+			ids = append(ids, part.PartId)
+		}
+		if len(ids) == 0 {
+			return nil
+		}
+		return tx.Where("user_id = ? AND upload_id = ? AND part_id IN ?", commit.UserId, commit.UploadId, ids).
+			Delete(&models.Upload{}).Error
+	})
 }
 
 // restoreCommittedParts puts a completed session's part rows back into the
@@ -89,13 +119,11 @@ func (a *apiService) restoreCommittedParts(ctx context.Context, userId int64, up
 		}
 		return nil, err
 	}
-	var active int64
-	if err := a.db.WithContext(ctx).Model(&models.File{}).
-		Where("id = ? AND user_id = ? AND status = ?", commit.FileId, userId, "active").
-		Count(&active).Error; err != nil {
+	file, err := a.committedUploadFile(ctx, userId, uploadId)
+	if err != nil {
 		return nil, err
 	}
-	if active == 0 || len(commit.Parts) == 0 {
+	if file == nil || len(commit.Parts) == 0 {
 		return nil, nil
 	}
 
@@ -114,6 +142,16 @@ func (a *apiService) restoreCommittedParts(ctx context.Context, userId int64, up
 			Size:        part.Size,
 			CreatedAt:   time.Now().UTC(),
 		})
+	}
+	if !uploadPartsAreContiguous(rows) {
+		return nil, a.discardUploadCommit(ctx, &commit)
+	}
+	checked, err := a.checkedUploadParts(ctx, rows)
+	if err != nil {
+		return nil, err
+	}
+	if len(checked) != len(rows) {
+		return nil, a.discardUploadCommit(ctx, &commit)
 	}
 	if err := a.db.WithContext(ctx).Clauses(clause.OnConflict{DoNothing: true}).Create(&rows).Error; err != nil {
 		return nil, err
