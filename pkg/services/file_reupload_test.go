@@ -81,3 +81,49 @@ func TestReuploadReplacesBrokenPayloadAndClearsCaches(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, broken.ID, got.ID.Value)
 }
+
+func TestReuploadUpdateRequiresFreshPartsOrVerifiedCommit(t *testing.T) {
+	db := openUploadReplayTestDB(t)
+	require.NoError(t, db.Exec(`CREATE TABLE IF NOT EXISTS teldrive.thumbnails (file_id uuid PRIMARY KEY)`).Error)
+	ctx := uploadIntegrityContext()
+	now := time.Now().UTC()
+	file := testPayloadFile()
+	file.Status, file.Encrypted, file.UpdatedAt = "active", utils.Ptr(false), &now
+	require.NoError(t, db.Create(file).Error)
+	a := &apiService{db: db, cnf: &config.ServerCmdConfig{}, cache: cache.NewNoopCache(), events: uploadTestEvents{}, lookupFileParts: func(ctx context.Context, f *models.File) ([]types.Part, error) {
+		if (*f.Parts)[0].ID == 777 {
+			return nil, models.ErrInvalidFile
+		}
+		return testPayloadLookup(ctx, f)
+	}}
+	req := &api.FileUpdate{UploadId: api.NewOptString("patch-repair"), Size: api.NewOptInt64(100), ChannelId: api.NewOptInt64(54321), Encrypted: api.NewOptBool(false)}
+	_, err := a.FilesUpdate(ctx, req, api.FilesUpdateParams{ID: file.ID})
+	require.Error(t, err, "an empty repair session must not leave the broken payload and report success")
+
+	// bclone overwrites existing files through PATCH, not POST /files.
+	blocks := make([]byte, 32)
+	tree := hash.SumToHex(hash.ComputeTreeHash(blocks))
+	canonical := testPayloadFile()
+	canonical.Name, canonical.Status, canonical.Hash, canonical.Encrypted = "broken-canonical", "active", &tree, utils.Ptr(false)
+	require.NoError(t, db.Create(canonical).Error)
+	require.NoError(t, db.Model(file).Update("referenced_file_id", canonical.ID).Error)
+	fresh := []models.Upload{{UploadId: "patch-repair", UserId: uploadReplayTestUser, PartNo: 1, PartId: 888, ChannelId: 54321, Size: 100, BlockHashes: blocks}}
+	require.NoError(t, db.Create(&fresh).Error)
+	got, err := a.FilesUpdate(ctx, req, api.FilesUpdateParams{ID: file.ID})
+	require.NoError(t, err)
+	require.Equal(t, file.ID, got.ID.Value)
+	var stored models.File
+	require.NoError(t, db.First(&stored, "id = ?", file.ID).Error)
+	require.Nil(t, stored.ReferencedFileId)
+	require.Equal(t, 888, (*stored.Parts)[0].ID)
+	require.Equal(t, int64(54321), *stored.ChannelId)
+	// The repaired file's session must also reconcile a lost PATCH response.
+	committed, err := a.committedUploadFile(ctx, uploadReplayTestUser, "patch-repair")
+	require.NoError(t, err)
+	require.NotNil(t, committed)
+	require.Equal(t, file.ID, committed.ID)
+	req.Parts = nil // new HTTP request, not the handler's mutated input
+	got, err = a.FilesUpdate(ctx, req, api.FilesUpdateParams{ID: file.ID})
+	require.NoError(t, err)
+	require.Equal(t, file.ID, got.ID.Value)
+}

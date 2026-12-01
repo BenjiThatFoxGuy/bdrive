@@ -23,6 +23,7 @@ import (
 	"github.com/tgdrive/teldrive/internal/auth"
 	"github.com/tgdrive/teldrive/internal/cache"
 	"github.com/tgdrive/teldrive/internal/category"
+	"github.com/tgdrive/teldrive/internal/crypt"
 	"github.com/tgdrive/teldrive/internal/database"
 	"github.com/tgdrive/teldrive/internal/events"
 	"github.com/tgdrive/teldrive/internal/filecache"
@@ -1643,13 +1644,37 @@ func (a *apiService) FilesUpdate(ctx context.Context, req *api.FileUpdate, param
 		if err := a.db.Where("upload_id = ? AND user_id = ?", uploadId, userId).Order("part_no").Find(&uploads).Error; err != nil {
 			return nil, &apiError{err: err}
 		}
+		if len(uploads) == 0 && (!req.Size.IsSet() || req.Size.Value > 0) {
+			committed, err := a.committedUploadFile(ctx, userId, uploadId)
+			if err != nil {
+				return nil, &apiError{err: err}
+			}
+			if committed != nil && committed.ID == params.ID && (!req.Size.IsSet() || (committed.Size != nil && *committed.Size == req.Size.Value)) {
+				return mapper.ToFileOut(*committed), nil
+			}
+			return nil, &apiError{err: errors.New("upload session has no parts; upload may still be in progress"), code: 409}
+		}
 		var totalSize int64
-		for _, u := range uploads {
+		for i, u := range uploads {
+			if u.PartNo != i+1 || u.PartId <= 0 || u.Size <= 0 {
+				return nil, &apiError{err: errors.New("upload session is incomplete or invalid"), code: 409}
+			}
+			partSize := u.Size
+			if u.Encrypted {
+				var err error
+				partSize, err = crypt.DecryptedSize(u.Size)
+				if err != nil || partSize <= 0 {
+					return nil, &apiError{err: models.ErrInvalidFile, code: 409}
+				}
+			}
 			req.Parts = append(req.Parts, api.Part{
 				ID:   u.PartId,
 				Salt: api.NewOptString(u.Salt),
 			})
-			totalSize += u.Size
+			totalSize += partSize
+		}
+		if req.Size.IsSet() && req.Size.Value > 0 && req.Size.Value != totalSize {
+			return nil, &apiError{err: errors.New("upload size mismatch"), code: 409}
 		}
 		if req.Size.Value == 0 {
 			req.Size.SetTo(totalSize)
@@ -1764,8 +1789,12 @@ func (a *apiService) FilesUpdate(ctx context.Context, req *api.FileUpdate, param
 			tx.Where("file_id = ?", params.ID).Delete(&models.Thumbnail{})
 		}
 
-		// Delete uploads after successful update
+		// Updates need the same replay snapshot as creates. Otherwise a lost
+		// PATCH response forces the next retry to reupload healthy content.
 		if uploadId != "" {
+			if err := recordUploadCommit(tx, userId, uploadId, params.ID, req.Size.Value, uploads); err != nil {
+				return err
+			}
 			if err := tx.Where("upload_id = ? AND user_id = ?", uploadId, userId).Delete(&models.Upload{}).Error; err != nil {
 				return err
 			}
@@ -1786,6 +1815,9 @@ func (a *apiService) FilesUpdate(ctx context.Context, req *api.FileUpdate, param
 		a.db.Where("file_id = ?", params.ID).Delete(&models.Thumbnail{})
 	}
 	a.cache.Delete(ctx, keys...)
+	if isContentUpdate {
+		a.fileCache.Delete(params.ID)
+	}
 
 	var parentID string
 	if file.ParentId != nil {
