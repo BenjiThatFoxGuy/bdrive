@@ -1747,18 +1747,23 @@ func (a *apiService) FilesUpdate(ctx context.Context, req *api.FileUpdate, param
 			treeHash := hash.SumToHex(hash.ComputeTreeHash(allBlockHashes))
 			updateDb.Hash = &treeHash
 
-			// DEDUP CHECK: After updating content with new hash, check if it matches another file's hash
-			// If it does, we might be re-deduplicating with a different file (less common but possible)
-			existingFile, err := a.findReadableDuplicate(ctx, tx, currentFile.UserId, treeHash, currentFile.ID)
-			if err != nil {
-				logging.FromContext(ctx).Error("dedup check on update failed", zap.Error(err))
+			encrypted := currentFile.IsEncrypted()
+			if updateDb.Encrypted != nil {
+				encrypted = updateDb.IsEncrypted()
 			}
-			if existingFile != nil && existingFile.ID != currentFile.ID {
-				// Found a duplicate with new hash: point this file to the canonical copy
-				updateDb.ReferencedFileId = utils.Ptr(existingFile.ID)
-				updateDb.Parts = existingFile.Parts
-				updateDb.ChannelId = existingFile.ChannelId
-				clearReference = false
+			// Encrypted uploads retain their own ciphertext and salts even
+			// when their plaintext hash matches an existing unencrypted file.
+			if !encrypted {
+				existingFile, err := a.findReadableDuplicate(ctx, tx, currentFile.UserId, treeHash, currentFile.ID)
+				if err != nil {
+					return err
+				}
+				if existingFile != nil {
+					updateDb.ReferencedFileId = utils.Ptr(existingFile.ID)
+					updateDb.Parts = existingFile.Parts
+					updateDb.ChannelId = existingFile.ChannelId
+					clearReference = false
+				}
 			}
 		}
 

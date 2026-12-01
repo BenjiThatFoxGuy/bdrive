@@ -9,6 +9,7 @@ import (
 	"github.com/tgdrive/teldrive/internal/api"
 	"github.com/tgdrive/teldrive/internal/cache"
 	"github.com/tgdrive/teldrive/internal/config"
+	"github.com/tgdrive/teldrive/internal/crypt"
 	"github.com/tgdrive/teldrive/internal/events"
 	"github.com/tgdrive/teldrive/internal/hash"
 	"github.com/tgdrive/teldrive/internal/utils"
@@ -126,4 +127,20 @@ func TestReuploadUpdateRequiresFreshPartsOrVerifiedCommit(t *testing.T) {
 	got, err = a.FilesUpdate(ctx, req, api.FilesUpdateParams{ID: file.ID})
 	require.NoError(t, err)
 	require.Equal(t, file.ID, got.ID.Value)
+
+	// Encrypting the same content must not borrow a plaintext duplicate.
+	plain := testPayloadFile()
+	plain.Name, plain.Status, plain.Hash, plain.Encrypted = "healthy-plaintext", "active", &tree, utils.Ptr(false)
+	(*plain.Parts)[0].ID = 888
+	require.NoError(t, db.Create(plain).Error)
+	encrypted := []models.Upload{{UploadId: "encrypt-repair", UserId: uploadReplayTestUser, PartNo: 1, PartId: 889, ChannelId: 54321, Size: crypt.EncryptedSize(100), Encrypted: true, Salt: "salt", BlockHashes: blocks}}
+	require.NoError(t, db.Create(&encrypted).Error)
+	req = &api.FileUpdate{UploadId: api.NewOptString("encrypt-repair"), Size: api.NewOptInt64(100), ChannelId: api.NewOptInt64(54321), Encrypted: api.NewOptBool(true)}
+	_, err = a.FilesUpdate(ctx, req, api.FilesUpdateParams{ID: file.ID})
+	require.NoError(t, err)
+	stored = models.File{}
+	require.NoError(t, db.First(&stored, "id = ?", file.ID).Error)
+	require.Nil(t, stored.ReferencedFileId)
+	require.Equal(t, 889, (*stored.Parts)[0].ID)
+	require.NoError(t, stored.ValidateStream())
 }
