@@ -18,8 +18,10 @@ import (
 	"github.com/tgdrive/teldrive/internal/api"
 	"github.com/tgdrive/teldrive/internal/auth"
 	"github.com/tgdrive/teldrive/internal/config"
+	"github.com/tgdrive/teldrive/internal/utils"
 	"github.com/tgdrive/teldrive/pkg/models"
 	"github.com/tgdrive/teldrive/pkg/types"
+	"gorm.io/datatypes"
 )
 
 const uploadReplayTestUser = int64(987654322)
@@ -100,7 +102,7 @@ func TestReplayUploadPart(t *testing.T) {
 func TestUploadCommitReplay(t *testing.T) {
 	db := openUploadReplayTestDB(t)
 	ctx := context.Background()
-	a := &apiService{db: db}
+	a := &apiService{db: db, lookupFileParts: testPayloadLookup}
 
 	now := time.Now().UTC()
 	size := int64(100)
@@ -109,6 +111,8 @@ func TestUploadCommitReplay(t *testing.T) {
 		Name: "song.flac", Type: "file", MimeType: "audio/flac", Size: &size,
 		UserId: uploadReplayTestUser, Status: "active", Encrypted: &no,
 		CreatedAt: &now, UpdatedAt: &now,
+		ChannelId: utils.Ptr(int64(-1001234567890)),
+		Parts:     utils.Ptr(datatypes.NewJSONSlice([]api.Part{{ID: 777}})),
 	}
 	require.NoError(t, db.Create(&file).Error)
 
@@ -200,7 +204,7 @@ func TestUploadUploadRetiresConflictingPartRows(t *testing.T) {
 	}
 	require.NoError(t, db.Create(&stale).Error)
 
-	a := &apiService{db: db, cnf: &config.ServerCmdConfig{}}
+	a := &apiService{db: db, cnf: &config.ServerCmdConfig{}, lookupFileParts: testPayloadLookup}
 	require.NoError(t, a.retireStaleUploadSession(ctx, uploadReplayTestUser, "stale-session"))
 
 	var left int64
@@ -223,6 +227,8 @@ func TestUploadEndpointsReplayFromCommit(t *testing.T) {
 		Name: "song.flac", Type: "file", MimeType: "audio/flac", Size: &size,
 		UserId: uploadReplayTestUser, Status: "active", Encrypted: &no,
 		CreatedAt: &now, UpdatedAt: &now,
+		ChannelId: utils.Ptr(int64(-1001234567890)),
+		Parts:     utils.Ptr(datatypes.NewJSONSlice([]api.Part{{ID: 555}})),
 	}
 	require.NoError(t, db.Create(&file).Error)
 	uploads := []models.Upload{{
@@ -238,7 +244,7 @@ func TestUploadEndpointsReplayFromCommit(t *testing.T) {
 
 	// Minimal service: if the replay guard misses, these calls fall through
 	// to client creation and fail instead of reaching Telegram.
-	a := &apiService{db: db, cnf: &config.ServerCmdConfig{}}
+	a := &apiService{db: db, cnf: &config.ServerCmdConfig{}, lookupFileParts: testPayloadLookup}
 
 	parts, err := a.UploadsPartsById(ctx, api.UploadsPartsByIdParams{ID: "endpoint-session"})
 	require.NoError(t, err)

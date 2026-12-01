@@ -13,8 +13,10 @@ import (
 	"github.com/tgdrive/teldrive/internal/api"
 	"github.com/tgdrive/teldrive/internal/auth"
 	"github.com/tgdrive/teldrive/internal/config"
+	"github.com/tgdrive/teldrive/internal/utils"
 	"github.com/tgdrive/teldrive/pkg/models"
 	"github.com/tgdrive/teldrive/pkg/types"
+	"gorm.io/datatypes"
 )
 
 // A completed session can collect stray part rows from a late retry of the
@@ -35,6 +37,8 @@ func TestFilesCreateReconcilesCommittedSessionWithStrayParts(t *testing.T) {
 		Name: "complete.flac", Type: "file", MimeType: "audio/flac", Size: &size,
 		UserId: uploadReplayTestUser, Status: "active", Encrypted: &no, ParentId: &parent,
 		CreatedAt: &now, UpdatedAt: &now,
+		ChannelId: utils.Ptr(int64(-1001234567890)),
+		Parts:     utils.Ptr(datatypes.NewJSONSlice([]api.Part{{ID: 1001}, {ID: 1002}})),
 	}
 	require.NoError(t, db.Create(&file).Error)
 
@@ -56,7 +60,7 @@ func TestFilesCreateReconcilesCommittedSessionWithStrayParts(t *testing.T) {
 	}
 	require.NoError(t, db.Create(&stray).Error)
 
-	a := &apiService{db: db, cnf: &config.ServerCmdConfig{}}
+	a := &apiService{db: db, cnf: &config.ServerCmdConfig{}, lookupFileParts: testPayloadLookup}
 	req := &api.File{
 		Name: "complete.flac", Type: api.FileTypeFile,
 		ParentId: api.NewOptString(parent), Size: api.NewOptInt64(size),
