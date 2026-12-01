@@ -589,6 +589,14 @@ func (a *apiService) FilesCreate(ctx context.Context, fileIn *api.File) (*api.Fi
 			return err
 		}
 
+		// An upsert can repair an existing file without changing its ID.
+		// Drop its old thumbnail atomically with the replacement payload.
+		if fileDB.Type == string(api.FileTypeFile) {
+			if err := tx.Where("file_id = ?", fileDB.ID).Delete(&models.Thumbnail{}).Error; err != nil {
+				return err
+			}
+		}
+
 		// Snapshot the session before dropping its rows, so a replay of the
 		// same session can be answered without a second Telegram upload.
 		// This runs inside the file-creation transaction, so a failed create
@@ -609,6 +617,11 @@ func (a *apiService) FilesCreate(ctx context.Context, fileIn *api.File) (*api.Fi
 		return nil, &apiError{err: err}
 	}
 
+	if fileDB.Type == string(api.FileTypeFile) {
+		a.cache.Delete(ctx, cache.KeyFile(fileDB.ID), cache.KeyFileMessages(fileDB.ID))
+		a.cache.DeletePattern(ctx, cache.KeyFileLocationPattern(fileDB.ID))
+		a.fileCache.Delete(fileDB.ID)
+	}
 	if fileDB.ParentId != nil {
 		parentID = fileDB.ParentId
 	}
