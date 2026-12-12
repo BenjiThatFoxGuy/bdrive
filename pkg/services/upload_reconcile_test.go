@@ -77,6 +77,15 @@ func openUploadReplayTestDB(t *testing.T) *gorm.DB {
 	}
 	require.NoError(t, db.Exec(up).Error)
 
+	migration, err = os.ReadFile("../../internal/database/migrations/20261212120000_add_upload_staging.sql")
+	require.NoError(t, err)
+	up = string(migration)
+	if i := strings.Index(up, "-- +goose Down"); i >= 0 {
+		up = up[:i]
+	}
+	require.NoError(t, db.Exec(up).Error)
+
+	require.NoError(t, db.Where("user_id = ?", uploadReplayTestUser).Delete(&models.UploadStage{}).Error)
 	require.NoError(t, db.Where("user_id = ?", uploadReplayTestUser).Delete(&models.UploadCommit{}).Error)
 	require.NoError(t, db.Where("user_id = ?", uploadReplayTestUser).Delete(&models.Upload{}).Error)
 	require.NoError(t, db.Where("user_id = ?", uploadReplayTestUser).Delete(&models.File{}).Error)

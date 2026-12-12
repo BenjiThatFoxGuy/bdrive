@@ -183,15 +183,58 @@ func (c *Cache) StorePinned(fileID string, size int64) (io.WriteCloser, error) {
 		return nil, ErrSkipped
 	}
 	id := pinnedPrefix + fileID
+	// Upload payloads must survive process restarts, so disk is mandatory.
+	// Mirror small parts into RAM as well for fast reads, without making RAM
+	// the only copy when a process exits.
+	if c.disk == nil || size > c.cfg.DiskMaxBytes || (c.cfg.DiskMaxFileByte > 0 && size > c.cfg.DiskMaxFileByte) {
+		return nil, ErrFull
+	}
+	diskWriter, err := c.disk.storePinned(id, size)
+	if err != nil {
+		return nil, err
+	}
+	writers := []io.WriteCloser{diskWriter}
 	if c.mem != nil && size <= c.cfg.MemoryMaxFileByte {
-		if w, ok := c.mem.storePinned(id, size); ok {
-			return w, nil
+		if memWriter, ok := c.mem.storePinned(id, size); ok {
+			writers = append(writers, memWriter)
 		}
 	}
-	if c.disk != nil && size <= c.cfg.DiskMaxBytes && (c.cfg.DiskMaxFileByte <= 0 || size <= c.cfg.DiskMaxFileByte) {
-		return c.disk.storePinned(id, size)
+	return &pinnedWriter{writers: writers}, nil
+}
+
+type pinnedWriter struct {
+	writers []io.WriteCloser
+	closed  bool
+}
+
+func (w *pinnedWriter) Write(p []byte) (int, error) {
+	if w.closed {
+		return 0, errors.New("filecache: write after close")
 	}
-	return nil, ErrFull
+	for _, writer := range w.writers {
+		n, err := writer.Write(p)
+		if err != nil {
+			return n, err
+		}
+		if n != len(p) {
+			return n, io.ErrShortWrite
+		}
+	}
+	return len(p), nil
+}
+
+func (w *pinnedWriter) Close() error {
+	if w.closed {
+		return nil
+	}
+	w.closed = true
+	var firstErr error
+	for _, writer := range w.writers {
+		if err := writer.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	return firstErr
 }
 
 // OpenPinned reads a staged payload without exposing its internal namespace.

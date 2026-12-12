@@ -23,7 +23,7 @@ func TestPinnedUploadsSpillFromMemoryToDiskWithoutEviction(t *testing.T) {
 	cfg := testConfig(t, t.TempDir())
 	cfg.MemoryMaxBytes = 8
 	cfg.MemoryMaxFileByte = 8
-	cfg.DiskMaxBytes = 8
+	cfg.DiskMaxBytes = 16
 	c, err := New(cfg, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -76,7 +76,7 @@ func TestPinnedUploadCapacityNeverEvictsActiveParts(t *testing.T) {
 	cfg := testConfig(t, t.TempDir())
 	cfg.MemoryMaxBytes = 8
 	cfg.MemoryMaxFileByte = 8
-	cfg.DiskMaxBytes = 8
+	cfg.DiskMaxBytes = 16
 	c, err := New(cfg, nil)
 	if err != nil {
 		t.Fatal(err)
