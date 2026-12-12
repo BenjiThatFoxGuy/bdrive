@@ -46,6 +46,7 @@ func openUploadReplayTestDB(t *testing.T) *gorm.DB {
 	// real migration file so its SQL is exercised too.
 	for _, ddl := range []string{
 		`CREATE SCHEMA IF NOT EXISTS teldrive`,
+		`DROP TABLE IF EXISTS teldrive.upload_stages`,
 		`DROP TABLE IF EXISTS teldrive.upload_commits`,
 		`DROP TABLE IF EXISTS teldrive.files`,
 		`DROP TABLE IF EXISTS teldrive.uploads`,
