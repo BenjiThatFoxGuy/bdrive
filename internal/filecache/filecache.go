@@ -30,6 +30,12 @@ import (
 // tier. It is not a failure: the caller simply streams without caching.
 var ErrSkipped = errors.New("filecache: file too large to cache")
 
+// ErrFull is returned by StorePinned when every enabled tier is full of
+// non-evictable upload data. Unlike Store, pinned writes must never be dropped.
+var ErrFull = errors.New("filecache: pinned capacity exhausted")
+
+const pinnedPrefix = "\x00upload-stage:"
+
 // Config describes the two tiers. Sizes are bytes, TTLs are durations.
 type Config struct {
 	MemoryEnabled     bool
@@ -167,6 +173,60 @@ func (c *Cache) Store(fileID string, size int64) (io.WriteCloser, error) {
 	}
 }
 
+// StorePinned stages an upload payload in memory or on disk. Pinned entries
+// are not evicted to make room for other writes and disk entries survive a
+// process restart. Close publishes only a complete payload of the declared
+// size. The caller must delete the entry after the upload session is committed
+// or retired.
+func (c *Cache) StorePinned(fileID string, size int64) (io.WriteCloser, error) {
+	if c == nil || fileID == "" || size <= 0 {
+		return nil, ErrSkipped
+	}
+	id := pinnedPrefix + fileID
+	if c.mem != nil && size <= c.cfg.MemoryMaxFileByte {
+		if w, ok := c.mem.storePinned(id, size); ok {
+			return w, nil
+		}
+	}
+	if c.disk != nil && size <= c.cfg.DiskMaxBytes && (c.cfg.DiskMaxFileByte <= 0 || size <= c.cfg.DiskMaxFileByte) {
+		return c.disk.storePinned(id, size)
+	}
+	return nil, ErrFull
+}
+
+// OpenPinned reads a staged payload without exposing its internal namespace.
+func (c *Cache) OpenPinned(fileID string) (*Entry, bool) {
+	if c == nil || fileID == "" {
+		return nil, false
+	}
+	id := pinnedPrefix + fileID
+	if c.mem != nil {
+		if data, ok := c.mem.get(id); ok {
+			return &Entry{FileID: fileID, Size: int64(len(data)), Tier: "memory", ReadSeekCloser: readSeekNopCloser{bytes.NewReader(data)}}, true
+		}
+	}
+	if c.disk != nil {
+		if f, size, ok := c.disk.get(id); ok {
+			return &Entry{FileID: fileID, Size: size, Tier: "disk", ReadSeekCloser: f}, true
+		}
+	}
+	return nil, false
+}
+
+// DeletePinned removes staged upload data from every tier.
+func (c *Cache) DeletePinned(fileID string) {
+	if c == nil || fileID == "" {
+		return
+	}
+	id := pinnedPrefix + fileID
+	if c.mem != nil {
+		c.mem.delete(id)
+	}
+	if c.disk != nil {
+		c.disk.delete(id)
+	}
+}
+
 // Delete drops fileID from every tier. Used when a file is removed or replaced.
 func (c *Cache) Delete(fileID string) {
 	if c == nil || fileID == "" {
@@ -220,6 +280,7 @@ type memItem struct {
 	data       []byte
 	expires    time.Time
 	lastAccess time.Time
+	pinned     bool
 }
 
 type memTier struct {
@@ -229,6 +290,7 @@ type memTier struct {
 
 	mu        sync.Mutex
 	bytes     int64
+	reserved  int64
 	evictions int64
 	items     map[string]*list.Element
 	lru       *list.List
@@ -242,15 +304,26 @@ func newMemTier(maxBytes, maxFileByte int64, ttl time.Duration) *memTier {
 }
 
 type memWriter struct {
-	t    *memTier
-	id   string
-	size int64
-	buf  []byte
-	done bool
+	t      *memTier
+	id     string
+	size   int64
+	buf    []byte
+	done   bool
+	pinned bool
 }
 
 func (t *memTier) store(id string, size int64) io.WriteCloser {
 	return &memWriter{t: t, id: id, size: size}
+}
+
+func (t *memTier) storePinned(id string, size int64) (io.WriteCloser, bool) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if size > t.maxFileByte || t.bytes+t.reserved+size > t.maxBytes {
+		return nil, false
+	}
+	t.reserved += size
+	return &memWriter{t: t, id: id, size: size, pinned: true}, true
 }
 
 func (w *memWriter) Write(p []byte) (int, error) {
@@ -271,15 +344,39 @@ func (w *memWriter) Close() error {
 	w.done = true
 	if int64(len(w.buf)) != w.size {
 		// Truncated download: do not publish a partial file.
+		if w.pinned {
+			w.t.release(w.size)
+		}
 		return nil
 	}
-	w.t.put(w.id, w.buf)
+	if w.pinned {
+		w.t.putPinned(w.id, w.buf)
+	} else {
+		w.t.put(w.id, w.buf)
+	}
 	return nil
 }
 
+func (t *memTier) release(size int64) {
+	t.mu.Lock()
+	t.reserved -= size
+	t.mu.Unlock()
+}
+
 func (t *memTier) put(id string, data []byte) {
+	t.putItem(id, data, false)
+}
+
+func (t *memTier) putPinned(id string, data []byte) {
+	t.putItem(id, data, true)
+}
+
+func (t *memTier) putItem(id string, data []byte, pinned bool) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	if pinned {
+		t.reserved -= int64(len(data))
+	}
 
 	now := time.Now()
 	if el, ok := t.items[id]; ok {
@@ -287,12 +384,15 @@ func (t *memTier) put(id string, data []byte) {
 		t.bytes -= int64(len(el.Value.(*memItem).data))
 		delete(t.items, id)
 	}
-	item := &memItem{id: id, data: data, expires: now.Add(t.ttl), lastAccess: now}
+	item := &memItem{id: id, data: data, expires: now.Add(t.ttl), lastAccess: now, pinned: pinned}
 	t.items[id] = t.lru.PushFront(item)
 	t.bytes += int64(len(data))
 
 	for t.bytes > t.maxBytes {
 		back := t.lru.Back()
+		for back != nil && back.Value.(*memItem).pinned {
+			back = back.Prev()
+		}
 		if back == nil {
 			break
 		}
@@ -372,6 +472,7 @@ type diskItem struct {
 	size       int64
 	expires    time.Time
 	lastAccess time.Time
+	pinned     bool
 }
 
 type diskTier struct {
@@ -382,6 +483,7 @@ type diskTier struct {
 
 	mu        sync.Mutex
 	bytes     int64
+	reserved  int64
 	evictions int64
 	items     map[string]*list.Element
 	lru       *list.List
@@ -426,7 +528,7 @@ func (t *diskTier) scan() error {
 			continue
 		}
 		item := &diskItem{id: id, path: filepath.Join(t.path, name), size: info.Size(),
-			expires: info.ModTime().Add(t.ttl), lastAccess: info.ModTime()}
+			expires: info.ModTime().Add(t.ttl), lastAccess: info.ModTime(), pinned: strings.HasPrefix(id, pinnedPrefix)}
 		t.items[id] = t.lru.PushFront(item)
 		t.bytes += info.Size()
 	}
@@ -449,13 +551,36 @@ func (t *diskTier) idFor(name string) (string, bool) {
 }
 
 func (t *diskTier) store(id string, size int64) (io.WriteCloser, error) {
+	return t.storeWriter(id, size, false)
+}
+
+func (t *diskTier) storePinned(id string, size int64) (io.WriteCloser, error) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.maxFileByte > 0 && size > t.maxFileByte {
+		return nil, ErrFull
+	}
+	t.evictForPinnedLocked(size)
+	if t.bytes+t.reserved+size > t.maxBytes {
+		return nil, ErrFull
+	}
+	t.reserved += size
+	w, err := t.storeWriter(id, size, true)
+	if err != nil {
+		t.reserved -= size
+		return nil, err
+	}
+	return w, nil
+}
+
+func (t *diskTier) storeWriter(id string, size int64, pinned bool) (io.WriteCloser, error) {
 	final := filepath.Join(t.path, t.nameFor(id))
 	tmp := final + fmt.Sprintf(".tmp-%d", time.Now().UnixNano())
 	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 	if err != nil {
 		return nil, fmt.Errorf("filecache: create temp: %w", err)
 	}
-	return &diskWriter{t: t, id: id, size: size, f: f, tmp: tmp, final: final}, nil
+	return &diskWriter{t: t, id: id, size: size, f: f, tmp: tmp, final: final, pinned: pinned}, nil
 }
 
 type diskWriter struct {
@@ -467,6 +592,7 @@ type diskWriter struct {
 	final   string
 	written int64
 	done    bool
+	pinned  bool
 }
 
 func (w *diskWriter) Write(p []byte) (int, error) {
@@ -488,23 +614,53 @@ func (w *diskWriter) Close() error {
 	w.done = true
 	if err := w.f.Close(); err != nil {
 		_ = os.Remove(w.tmp)
+		if w.pinned {
+			w.t.release(w.size)
+		}
 		return err
 	}
 	if w.written != w.size {
 		_ = os.Remove(w.tmp)
+		if w.pinned {
+			w.t.release(w.size)
+		}
 		return nil
 	}
 	if err := os.Rename(w.tmp, w.final); err != nil {
 		_ = os.Remove(w.tmp)
+		if w.pinned {
+			w.t.release(w.size)
+		}
 		return fmt.Errorf("filecache: publish: %w", err)
 	}
-	w.t.put(w.id, w.final, w.size)
+	if w.pinned {
+		w.t.putPinned(w.id, w.final, w.size)
+	} else {
+		w.t.put(w.id, w.final, w.size)
+	}
 	return nil
 }
 
+func (t *diskTier) release(size int64) {
+	t.mu.Lock()
+	t.reserved -= size
+	t.mu.Unlock()
+}
+
 func (t *diskTier) put(id, path string, size int64) {
+	t.putItem(id, path, size, false)
+}
+
+func (t *diskTier) putPinned(id, path string, size int64) {
+	t.putItem(id, path, size, true)
+}
+
+func (t *diskTier) putItem(id, path string, size int64, pinned bool) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	if pinned {
+		t.reserved -= size
+	}
 
 	now := time.Now()
 	if el, ok := t.items[id]; ok {
@@ -513,7 +669,7 @@ func (t *diskTier) put(id, path string, size int64) {
 		t.bytes -= el.Value.(*diskItem).size
 		delete(t.items, id)
 	}
-	item := &diskItem{id: id, path: path, size: size, expires: now.Add(t.ttl), lastAccess: now}
+	item := &diskItem{id: id, path: path, size: size, expires: now.Add(t.ttl), lastAccess: now, pinned: pinned}
 	t.items[id] = t.lru.PushFront(item)
 	t.bytes += size
 
@@ -531,8 +687,29 @@ func (t *diskTier) evictOverflow() {
 func (t *diskTier) evictOverflowLocked() {
 	for t.bytes > t.maxBytes {
 		back := t.lru.Back()
+		for back != nil && back.Value.(*diskItem).pinned {
+			back = back.Prev()
+		}
 		if back == nil {
 			break
+		}
+		item := back.Value.(*diskItem)
+		_ = os.Remove(item.path)
+		t.lru.Remove(back)
+		delete(t.items, item.id)
+		t.bytes -= item.size
+		t.evictions++
+	}
+}
+
+func (t *diskTier) evictForPinnedLocked(size int64) {
+	for t.bytes+t.reserved+size > t.maxBytes {
+		back := t.lru.Back()
+		for back != nil && back.Value.(*diskItem).pinned {
+			back = back.Prev()
+		}
+		if back == nil {
+			return
 		}
 		item := back.Value.(*diskItem)
 		_ = os.Remove(item.path)
