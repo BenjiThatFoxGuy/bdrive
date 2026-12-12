@@ -52,6 +52,9 @@ type apiService struct {
 	// fileCache holds decrypted file contents so a repeat request for the same
 	// file does not go back to Telegram. Nil when disabled.
 	fileCache *filecache.Cache
+	// uploadStagingCache holds incoming unencrypted parts until dedup or
+	// materialization is decided. Unlike fileCache, it is always enabled.
+	uploadStagingCache *filecache.Cache
 }
 
 func (a *apiService) newMiddlewares(ctx context.Context, retries int) []telegram.Middleware {
@@ -219,7 +222,8 @@ func NewApiService(db *gorm.DB,
 	cache cache.Cacher,
 	botSelector tgc.BotSelector,
 	events events.EventBroadcaster,
-	fileCache *filecache.Cache) *apiService {
+	fileCache *filecache.Cache,
+	uploadStagingCache *filecache.Cache) *apiService {
 
 	var zipSlots chan struct{}
 	if limit := cnf.Files.ZipMaxConcurrent; limit > 0 {
@@ -227,15 +231,16 @@ func NewApiService(db *gorm.DB,
 	}
 
 	return &apiService{
-		db:             db,
-		cnf:            cnf,
-		cache:          cache,
-		botSelector:    botSelector,
-		events:         events,
-		channelManager: tgc.NewChannelManager(db, cache, &cnf.TG),
-		dedup:          newDedupManager(),
-		zipSlots:       zipSlots,
-		fileCache:      fileCache,
+		db:                 db,
+		cnf:                cnf,
+		cache:              cache,
+		botSelector:        botSelector,
+		events:             events,
+		channelManager:     tgc.NewChannelManager(db, cache, &cnf.TG),
+		dedup:              newDedupManager(),
+		zipSlots:           zipSlots,
+		fileCache:          fileCache,
+		uploadStagingCache: uploadStagingCache,
 	}
 }
 

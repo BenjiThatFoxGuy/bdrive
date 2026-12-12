@@ -20,6 +20,25 @@ type Upload struct {
 	CreatedAt   time.Time `gorm:"default:timezone('utc'::text, now())"`
 }
 
+// UploadStage identifies bytes accepted from a client but not yet materialized
+// as Telegram messages. The local cache owns the payload; this row makes the
+// cache key discoverable and lets a restarted server resume the session.
+type UploadStage struct {
+	UserId      int64     `gorm:"type:bigint;primaryKey"`
+	UploadId    string    `gorm:"type:text;primaryKey"`
+	PartNo      int       `gorm:"type:integer;primaryKey"`
+	StageKey    string    `gorm:"type:text;not null;uniqueIndex"`
+	Name        string    `gorm:"type:text;not null"`
+	ChannelId   int64     `gorm:"type:bigint;not null;default:0"`
+	Size        int64     `gorm:"type:bigint;not null"`
+	Encrypted   bool      `gorm:"default:false"`
+	Salt        string    `gorm:"type:text"`
+	BlockHashes []byte    `gorm:"type:bytea"`
+	CreatedAt   time.Time `gorm:"default:timezone('utc'::text, now())"`
+}
+
+func (UploadStage) TableName() string { return "teldrive.upload_staging" }
+
 // CommittedPart is the part metadata kept after an upload session is folded
 // into a file. It is enough to answer a replayed part upload from the database
 // instead of sending the bytes to Telegram a second time.

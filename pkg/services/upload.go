@@ -6,9 +6,11 @@ import (
 	"crypto/sha256"
 	"database/sql"
 	"encoding/base64"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -28,6 +30,7 @@ import (
 	"github.com/gotd/td/tg"
 	"github.com/tgdrive/teldrive/pkg/mapper"
 	"github.com/tgdrive/teldrive/pkg/models"
+	"gorm.io/gorm"
 )
 
 var (
@@ -35,12 +38,75 @@ var (
 	ErrUploadFailed = errors.New("upload failed")
 )
 
+func uploadStageKey(userID int64, uploadID string, partNo int) string {
+	sum := sha256.Sum256([]byte(fmt.Sprintf("%d:%s:%d", userID, uploadID, partNo)))
+	return hex.EncodeToString(sum[:])
+}
+
+type uploadStageMaterializationKey struct{}
+
+func isUploadStageMaterialization(ctx context.Context) bool {
+	materializing, _ := ctx.Value(uploadStageMaterializationKey{}).(bool)
+	return materializing
+}
+
+func (a *apiService) cachedUploadStages(ctx context.Context, userID int64, uploadID string) ([]models.UploadStage, error) {
+	var stages []models.UploadStage
+	if a.uploadStagingCache == nil {
+		return nil, nil
+	}
+	retention := a.cnf.TG.Uploads.Retention
+	if retention <= 0 {
+		retention = 7 * 24 * time.Hour
+	}
+	cutoff := time.Now().UTC().Add(-retention)
+	if err := a.db.WithContext(ctx).
+		Where("user_id = ? AND upload_id = ?", userID, uploadID).
+		Order("part_no").Find(&stages).Error; err != nil {
+		return nil, err
+	}
+	valid := stages[:0]
+	for _, stage := range stages {
+		if stage.CreatedAt.Before(cutoff) {
+			a.uploadStagingCache.DeletePinned(stage.StageKey)
+			if err := a.db.WithContext(ctx).Where("user_id = ? AND upload_id = ? AND part_no = ?", userID, uploadID, stage.PartNo).
+				Delete(&models.UploadStage{}).Error; err != nil {
+				return nil, err
+			}
+			continue
+		}
+		entry, ok := a.uploadStagingCache.OpenPinned(stage.StageKey)
+		if ok {
+			_ = entry.Close()
+			valid = append(valid, stage)
+			continue
+		}
+		if err := a.db.WithContext(ctx).Where("user_id = ? AND upload_id = ? AND part_no = ?", userID, uploadID, stage.PartNo).
+			Delete(&models.UploadStage{}).Error; err != nil {
+			return nil, err
+		}
+	}
+	return valid, nil
+}
+
 func (a *apiService) UploadsDelete(ctx context.Context, params api.UploadsDeleteParams) error {
 	userId := auth.GetUser(ctx)
 	// Scoped to the caller: the upload id is chosen by the client, so without this
 	// anyone could delete another user's in-progress upload by naming its id.
-	if err := a.db.Where("upload_id = ? AND user_id = ?", params.ID, userId).Delete(&models.Upload{}).Error; err != nil {
+	var stages []models.UploadStage
+	if err := a.db.Where("upload_id = ? AND user_id = ?", params.ID, userId).Find(&stages).Error; err != nil {
 		return &api.ErrorStatusCode{StatusCode: 500, Response: api.Error{Message: err.Error(), Code: 500}}
+	}
+	if err := a.db.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Where("upload_id = ? AND user_id = ?", params.ID, userId).Delete(&models.Upload{}).Error; err != nil {
+			return err
+		}
+		return tx.Where("upload_id = ? AND user_id = ?", params.ID, userId).Delete(&models.UploadStage{}).Error
+	}); err != nil {
+		return &api.ErrorStatusCode{StatusCode: 500, Response: api.Error{Message: err.Error(), Code: 500}}
+	}
+	for _, stage := range stages {
+		a.uploadStagingCache.DeletePinned(stage.StageKey)
 	}
 	return nil
 }
@@ -57,15 +123,26 @@ func (a *apiService) UploadsPartsById(ctx context.Context, params api.UploadsPar
 		Find(&parts).Error; err != nil {
 		return nil, &apiError{err: err}
 	}
-	hadLiveParts := len(parts) > 0
+	stages, err := a.cachedUploadStages(ctx, userId, params.ID)
+	if err != nil {
+		return nil, &apiError{err: err}
+	}
+	hadLiveParts := len(parts) > 0 || len(stages) > 0
 	checked, err := a.checkedUploadParts(ctx, parts)
 	if err != nil {
 		return nil, &apiError{err: err}
 	}
 	parts = checked
+	for _, stage := range stages {
+		parts = append(parts, models.Upload{
+			UploadId: stage.UploadId, UserId: stage.UserId, Name: stage.Name,
+			PartNo: stage.PartNo, ChannelId: stage.ChannelId, Size: stage.Size,
+			Encrypted: stage.Encrypted, Salt: stage.Salt, BlockHashes: stage.BlockHashes,
+		})
+	}
 	// A completed session has its upload rows deleted. If the client replayed
-	// the upload after losing a response, restore the committed parts so it
-	// can resume instead of pushing the same bytes to Telegram again.
+	// the upload after losing a response, restore committed parts so it can
+	// resume instead of pushing the same bytes to Telegram again.
 	if !hadLiveParts {
 		restored, err := a.restoreCommittedParts(ctx, userId, params.ID)
 		if err != nil {
@@ -73,6 +150,7 @@ func (a *apiService) UploadsPartsById(ctx context.Context, params api.UploadsPar
 		}
 		parts = restored
 	}
+	sort.Slice(parts, func(i, j int) bool { return parts[i].PartNo < parts[j].PartNo })
 	return mapper.ToUploadOut(parts), nil
 }
 
@@ -263,6 +341,64 @@ func (a *apiService) UploadsUpload(ctx context.Context, req *api.UploadsUploadRe
 		}
 	}
 
+	// Unencrypted parts enter the durable staging cache first. The client sees
+	// a successful part response, but Telegram is untouched until FilesCreate
+	// has hashed the complete file and ruled out a readable canonical copy.
+	if !isUploadStageMaterialization(ctx) && !params.Encrypted.Value && params.ContentLength > 0 {
+		stages, err := a.cachedUploadStages(ctx, userId, params.ID)
+		if err != nil {
+			return nil, &apiError{err: err}
+		}
+		for _, stage := range stages {
+			if stage.PartNo != params.PartNo {
+				continue
+			}
+			if stage.Size == params.ContentLength {
+				return replayUploadPart(models.Upload{
+					Name: stage.Name, PartNo: stage.PartNo, PartId: 0, ChannelId: stage.ChannelId,
+					Size: stage.Size, Encrypted: false, Salt: stage.Salt,
+				}), nil
+			}
+			if err := a.retireStaleUploadSession(ctx, userId, params.ID); err != nil {
+				return nil, &apiError{err: err}
+			}
+			break
+		}
+		if a.uploadStagingCache == nil {
+			return nil, &apiError{err: errors.New("upload staging cache is unavailable; refusing an unprotected upload"), code: 503}
+		}
+		stageKey := uploadStageKey(userId, params.ID, params.PartNo)
+		writer, err := a.uploadStagingCache.StorePinned(stageKey, params.ContentLength)
+		if err != nil {
+			return nil, &apiError{err: fmt.Errorf("stage upload part: %w", err), code: 507}
+		}
+		blockHasher := hash.NewBlockHasher()
+		written, copyErr := io.Copy(io.MultiWriter(writer, blockHasher), req.Content.Data)
+		closeErr := writer.Close()
+		if copyErr != nil || closeErr != nil || written != params.ContentLength {
+			a.uploadStagingCache.DeletePinned(stageKey)
+			if copyErr != nil {
+				return nil, &apiError{err: copyErr}
+			}
+			if closeErr != nil {
+				return nil, &apiError{err: closeErr}
+			}
+			return nil, &apiError{err: fmt.Errorf("upload part size mismatch: received %d, expected %d", written, params.ContentLength), code: 400}
+		}
+		stage := &models.UploadStage{
+			UserId: userId, UploadId: params.ID, PartNo: params.PartNo, StageKey: stageKey,
+			Name: params.PartName, ChannelId: params.ChannelId.Value, Size: written,
+			BlockHashes: blockHasher.Sum(),
+		}
+		if err := a.db.WithContext(ctx).Create(stage).Error; err != nil {
+			a.uploadStagingCache.DeletePinned(stageKey)
+			return nil, &apiError{err: err}
+		}
+		out := &api.UploadPart{Name: stage.Name, PartId: 0, ChannelId: stage.ChannelId, PartNo: stage.PartNo, Size: stage.Size, Encrypted: false}
+		logger.Debug("upload.staged", zap.String("upload_id", params.ID), zap.Int("part_no", params.PartNo), zap.Int64("size", written))
+		return out, nil
+	}
+
 	channelId := params.ChannelId.Value
 	if channelId == 0 {
 		var err error
@@ -367,6 +503,50 @@ func (a *apiService) UploadsUpload(ctx context.Context, req *api.UploadsUploadRe
 	}
 	logger.Debug("upload.complete", zap.Int("message_id", out.PartId), zap.Int64("final_size", out.Size), zap.Bool("encrypted", out.Encrypted))
 	return &out, nil
+}
+
+func (a *apiService) materializeStagedUploads(ctx context.Context, userID int64, uploadID, fileName string, uploads []models.Upload) ([]models.Upload, error) {
+	for i := range uploads {
+		if uploads[i].PartId != 0 {
+			continue
+		}
+		stageKey := uploadStageKey(userID, uploadID, uploads[i].PartNo)
+		entry, ok := a.uploadStagingCache.OpenPinned(stageKey)
+		if !ok {
+			return nil, fmt.Errorf("staged upload part %d is missing; retry the part upload", uploads[i].PartNo)
+		}
+		part, err := a.UploadsUpload(context.WithValue(ctx, uploadStageMaterializationKey{}, true),
+			&api.UploadsUploadReqWithContentType{
+				ContentType: "application/octet-stream",
+				Content:     api.UploadsUploadReq{Data: entry},
+			}, api.UploadsUploadParams{
+				ID: uploadID, ContentLength: uploads[i].Size,
+				PartName: uploads[i].Name, FileName: fileName, PartNo: uploads[i].PartNo,
+				ChannelId: api.NewOptInt64(uploads[i].ChannelId),
+				Encrypted: api.NewOptBool(false), Hashing: api.NewOptBool(true),
+			})
+		closeErr := entry.Close()
+		if err != nil {
+			return nil, err
+		}
+		if closeErr != nil {
+			return nil, closeErr
+		}
+		uploads[i].PartId = part.PartId
+		uploads[i].ChannelId = part.ChannelId
+		uploads[i].Size = part.Size
+		uploads[i].Encrypted = part.Encrypted
+		if part.Salt.IsSet() {
+			uploads[i].Salt = part.Salt.Value
+		}
+		if err := a.db.WithContext(ctx).
+			Where("user_id = ? AND upload_id = ? AND part_no = ?", userID, uploadID, uploads[i].PartNo).
+			Delete(&models.UploadStage{}).Error; err != nil {
+			return nil, err
+		}
+		a.uploadStagingCache.DeletePinned(stageKey)
+	}
+	return uploads, nil
 }
 
 func msgDocument(m tg.MessageClass) (*tg.Document, bool) {

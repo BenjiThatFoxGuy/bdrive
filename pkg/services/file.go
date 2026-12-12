@@ -10,6 +10,7 @@ import (
 	"mime"
 	"net/http"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -347,6 +348,7 @@ func (a *apiService) FilesCreate(ctx context.Context, fileIn *api.File) (*api.Fi
 		channelId int64
 		uploadId  string
 		uploads   []models.Upload
+		stages    []models.UploadStage
 	)
 
 	if fileIn.Path.Value == "" && fileIn.ParentId.Value == "" {
@@ -445,11 +447,24 @@ func (a *apiService) FilesCreate(ctx context.Context, fileIn *api.File) (*api.Fi
 			if err := a.db.Where("upload_id = ? AND user_id = ?", uploadId, userId).Order("part_no").Find(&uploads).Error; err != nil {
 				return nil, &apiError{err: err}
 			}
+			stages, err = a.cachedUploadStages(ctx, userId, uploadId)
+			if err != nil {
+				return nil, &apiError{err: err}
+			}
+			for _, stage := range stages {
+				uploads = append(uploads, models.Upload{
+					UploadId: stage.UploadId, UserId: stage.UserId, Name: stage.Name,
+					PartNo: stage.PartNo, PartId: 0, ChannelId: stage.ChannelId,
+					Size: stage.Size, Encrypted: stage.Encrypted, Salt: stage.Salt,
+					BlockHashes: stage.BlockHashes,
+				})
+			}
+			sort.Slice(uploads, func(i, j int) bool { return uploads[i].PartNo < uploads[j].PartNo })
 
-			// Validate parts: sum of sizes must equal file size and no partId should be 0
+			// Validate that staged and materialized parts are a complete session.
 			for _, upload := range uploads {
-				if upload.PartId == 0 {
-					return nil, &apiError{err: errors.New("invalid part: part_id cannot be zero"), code: 400}
+				if upload.PartId < 0 {
+					return nil, &apiError{err: errors.New("invalid part: negative part_id"), code: 400}
 				}
 			}
 
@@ -540,6 +555,37 @@ func (a *apiService) FilesCreate(ctx context.Context, fileIn *api.File) (*api.Fi
 		}
 	}
 
+	// Resolve duplicates before writing staged bytes to Telegram. This is the
+	// non-server-side-copy path: accept the upload session, hash it, and repoint
+	// when a readable canonical payload already exists.
+	if uploadId != "" && len(stages) > 0 {
+		duplicate := (*models.File)(nil)
+		if !fileDB.IsEncrypted() && fileDB.Hash != nil && *fileDB.Hash != "" {
+			query := a.db.WithContext(ctx).Where("NOT (name = ? AND parent_id IS NOT DISTINCT FROM ?)", fileDB.Name, fileDB.ParentId)
+			existing, err := a.findReadableDuplicate(ctx, query, userId, *fileDB.Hash, "")
+			if err != nil {
+				return nil, &apiError{err: err}
+			}
+			duplicate = existing
+		}
+		if duplicate != nil {
+			fileDB.ReferencedFileId = utils.Ptr(duplicate.ID)
+			fileDB.Parts = duplicate.Parts
+			fileDB.ChannelId = duplicate.ChannelId
+		} else {
+			var err error
+			uploads, err = a.materializeStagedUploads(ctx, userId, uploadId, fileIn.Name, uploads)
+			if err != nil {
+				return nil, &apiError{err: err}
+			}
+			materializedParts := make([]api.Part, 0, len(uploads))
+			for _, upload := range uploads {
+				materializedParts = append(materializedParts, api.Part{ID: upload.PartId, Salt: api.NewOptString(upload.Salt)})
+			}
+			fileDB.Parts = utils.Ptr(datatypes.NewJSONSlice(mapParts(materializedParts)))
+		}
+	}
+
 	// Use transaction to ensure dedup check + file creation + upload cleanup are atomic
 	err = a.db.Transaction(func(tx *gorm.DB) error {
 		if !fileDB.IsEncrypted() && fileDB.Hash != nil && *fileDB.Hash != "" && fileDB.Type == string(api.FileTypeFile) {
@@ -609,6 +655,9 @@ func (a *apiService) FilesCreate(ctx context.Context, fileIn *api.File) (*api.Fi
 			if err := tx.Where("upload_id = ? AND user_id = ?", uploadId, userId).Delete(&models.Upload{}).Error; err != nil {
 				return err
 			}
+			if err := tx.Where("upload_id = ? AND user_id = ?", uploadId, userId).Delete(&models.UploadStage{}).Error; err != nil {
+				return err
+			}
 		}
 
 		return nil
@@ -616,6 +665,9 @@ func (a *apiService) FilesCreate(ctx context.Context, fileIn *api.File) (*api.Fi
 
 	if err != nil {
 		return nil, &apiError{err: err}
+	}
+	for _, stage := range stages {
+		a.uploadStagingCache.DeletePinned(stage.StageKey)
 	}
 
 	if fileDB.Type == string(api.FileTypeFile) {
@@ -1637,6 +1689,7 @@ func (a *apiService) FilesUpdate(ctx context.Context, req *api.FileUpdate, param
 	isContentUpdate := false
 	uploadId := ""
 	var uploads []models.Upload
+	var stages []models.UploadStage
 
 	if req.UploadId.IsSet() && req.UploadId.Value != "" {
 		uploadId = req.UploadId.Value
@@ -1644,6 +1697,18 @@ func (a *apiService) FilesUpdate(ctx context.Context, req *api.FileUpdate, param
 		if err := a.db.Where("upload_id = ? AND user_id = ?", uploadId, userId).Order("part_no").Find(&uploads).Error; err != nil {
 			return nil, &apiError{err: err}
 		}
+		stages, err := a.cachedUploadStages(ctx, userId, uploadId)
+		if err != nil {
+			return nil, &apiError{err: err}
+		}
+		for _, stage := range stages {
+			uploads = append(uploads, models.Upload{
+				UploadId: stage.UploadId, UserId: stage.UserId, Name: stage.Name,
+				PartNo: stage.PartNo, ChannelId: stage.ChannelId, Size: stage.Size,
+				Encrypted: stage.Encrypted, Salt: stage.Salt, BlockHashes: stage.BlockHashes,
+			})
+		}
+		sort.Slice(uploads, func(i, j int) bool { return uploads[i].PartNo < uploads[j].PartNo })
 		if len(uploads) == 0 && (!req.Size.IsSet() || req.Size.Value > 0) {
 			committed, err := a.committedUploadFile(ctx, userId, uploadId)
 			if err != nil {
@@ -1656,7 +1721,7 @@ func (a *apiService) FilesUpdate(ctx context.Context, req *api.FileUpdate, param
 		}
 		var totalSize int64
 		for i, u := range uploads {
-			if u.PartNo != i+1 || u.PartId <= 0 || u.Size <= 0 {
+			if u.PartNo != i+1 || u.PartId < 0 || u.Size <= 0 {
 				return nil, &apiError{err: errors.New("upload session is incomplete or invalid"), code: 409}
 			}
 			partSize := u.Size
@@ -1718,6 +1783,52 @@ func (a *apiService) FilesUpdate(ctx context.Context, req *api.FileUpdate, param
 			updateDb.UpdatedAt = utils.Ptr(req.UpdatedAt.Value)
 		} else {
 			updateDb.UpdatedAt = utils.Ptr(time.Now().UTC())
+		}
+	}
+
+	// For staged fallback uploads, hash and search for a readable duplicate
+	// before materializing any part in Telegram. This mirrors FilesCreate and
+	// prevents PATCH retries from creating a second physical copy.
+	if uploadId != "" && len(stages) > 0 {
+		if blockHashesCover(uploads, req.Parts) {
+			var allBlockHashes []byte
+			for _, upload := range uploads {
+				allBlockHashes = append(allBlockHashes, upload.BlockHashes...)
+			}
+			treeHash := hash.SumToHex(hash.ComputeTreeHash(allBlockHashes))
+			updateDb.Hash = &treeHash
+			var current models.File
+			if err := a.db.Where("id = ? AND user_id = ?", params.ID, userId).First(&current).Error; err != nil {
+				return nil, &apiError{err: err}
+			}
+			encrypted := current.IsEncrypted()
+			if req.Encrypted.IsSet() {
+				encrypted = req.Encrypted.Value
+			}
+			var duplicate *models.File
+			if !encrypted {
+				var err error
+				duplicate, err = a.findReadableDuplicate(ctx, a.db.WithContext(ctx), userId, treeHash, current.ID)
+				if err != nil {
+					return nil, &apiError{err: err}
+				}
+			}
+			if duplicate != nil {
+				updateDb.ReferencedFileId = utils.Ptr(duplicate.ID)
+				updateDb.Parts = duplicate.Parts
+				updateDb.ChannelId = duplicate.ChannelId
+			} else {
+				var err error
+				uploads, err = a.materializeStagedUploads(ctx, userId, uploadId, req.Name.Value, uploads)
+				if err != nil {
+					return nil, &apiError{err: err}
+				}
+				req.Parts = make([]api.Part, 0, len(uploads))
+				for _, upload := range uploads {
+					req.Parts = append(req.Parts, api.Part{ID: upload.PartId, Salt: api.NewOptString(upload.Salt)})
+				}
+				updateDb.Parts = utils.Ptr(datatypes.NewJSONSlice(mapParts(req.Parts)))
+			}
 		}
 	}
 
@@ -1803,6 +1914,9 @@ func (a *apiService) FilesUpdate(ctx context.Context, req *api.FileUpdate, param
 			if err := tx.Where("upload_id = ? AND user_id = ?", uploadId, userId).Delete(&models.Upload{}).Error; err != nil {
 				return err
 			}
+			if err := tx.Where("upload_id = ? AND user_id = ?", uploadId, userId).Delete(&models.UploadStage{}).Error; err != nil {
+				return err
+			}
 		}
 
 		return tx.Where("id = ?", params.ID).First(&file).Error
@@ -1810,6 +1924,9 @@ func (a *apiService) FilesUpdate(ctx context.Context, req *api.FileUpdate, param
 
 	if err != nil {
 		return nil, &apiError{err: err}
+	}
+	for _, stage := range stages {
+		a.uploadStagingCache.DeletePinned(stage.StageKey)
 	}
 
 	keys := []string{cache.KeyFile(params.ID)}

@@ -6,6 +6,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"path/filepath"
 	"reflect"
 	"regexp"
 	"strings"
@@ -189,9 +190,15 @@ func runApplication(ctx context.Context, conf *config.ServerCmdConfig) {
 	if fileCache != nil && fileCache.Enabled() {
 		fileCache.Start(bgCtx)
 	}
+	uploadStagingCache, err := buildUploadStagingCache(conf, lg)
+	if err != nil {
+		lg.Error("upload_staging.init_failed", zap.Error(err))
+		os.Exit(1)
+	}
+	uploadStagingCache.Start(bgCtx)
 
 	// Setup and start HTTP server immediately
-	srv, shortlinkResolver := setupServer(conf, db, cacher, lg, botSelector, eventBroadcaster, fileCache)
+	srv, shortlinkResolver := setupServer(conf, db, cacher, lg, botSelector, eventBroadcaster, fileCache, uploadStagingCache)
 
 	var shortlinkSrv *http.Server
 	if conf.Shortlinks.Enabled {
@@ -303,9 +310,54 @@ func buildFileCache(cnf *config.ServerCmdConfig, lg *zap.Logger) *filecache.Cach
 	return c
 }
 
-func setupServer(cfg *config.ServerCmdConfig, db *gorm.DB, cache cache.Cacher, lg *zap.Logger, botSelector tgc.BotSelector, eventBroadcaster events.EventBroadcaster, fileCache *filecache.Cache) (*http.Server, services.ShortlinkResolver) {
+// buildUploadStagingCache creates the always-on cache used to resume accepted
+// uploads and decide deduplication before any Telegram parts are written.
+func buildUploadStagingCache(cnf *config.ServerCmdConfig, lg *zap.Logger) (*filecache.Cache, error) {
+	cfg := cnf.Files.Cache
+	memoryMB := cfg.MemoryMaxMB
+	if memoryMB <= 0 {
+		memoryMB = 256
+	}
+	memoryFileMB := cfg.MemoryMaxFileMB
+	if memoryFileMB <= 0 {
+		memoryFileMB = 64
+	}
+	diskMB := cfg.DiskMaxMB
+	if diskMB <= 0 {
+		diskMB = 20480
+	}
+	diskPath := cfg.DiskPath
+	if diskPath == "" {
+		diskPath = "/var/cache/teldrive"
+	}
+	ttl := cnf.TG.Uploads.Retention
+	if ttl <= 0 {
+		ttl = 7 * 24 * time.Hour
+	}
+	fc := filecache.Config{
+		MemoryEnabled: true, MemoryMaxBytes: memoryMB * 1024 * 1024,
+		MemoryMaxFileByte: memoryFileMB * 1024 * 1024, MemoryTTL: ttl,
+		DiskEnabled: true, DiskPath: filepath.Join(diskPath, "upload-staging"),
+		DiskMaxBytes: diskMB * 1024 * 1024, DiskTTL: ttl,
+	}
+	c, err := filecache.New(fc, lg)
+	if err != nil {
+		return nil, err
+	}
+	stats := c.Stats()
+	lg.Info("upload_staging.started",
+		zap.Int64("memory_budget_mb", memoryMB),
+		zap.Int64("disk_budget_mb", diskMB),
+		zap.String("disk_path", fc.DiskPath),
+		zap.Int("disk_entries_restored", stats.Disk.Entries),
+		zap.Duration("retention", ttl),
+	)
+	return c, nil
+}
 
-	apiSrv := services.NewApiService(db, cfg, cache, botSelector, eventBroadcaster, fileCache)
+func setupServer(cfg *config.ServerCmdConfig, db *gorm.DB, cache cache.Cacher, lg *zap.Logger, botSelector tgc.BotSelector, eventBroadcaster events.EventBroadcaster, fileCache *filecache.Cache, uploadStagingCache *filecache.Cache) (*http.Server, services.ShortlinkResolver) {
+
+	apiSrv := services.NewApiService(db, cfg, cache, botSelector, eventBroadcaster, fileCache, uploadStagingCache)
 
 	srv, err := api.NewServer(apiSrv, auth.NewSecurityHandler(db, cache, &cfg.JWT), api.WithErrorHandler(auth.HTTPErrorHandler))
 
