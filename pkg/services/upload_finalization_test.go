@@ -17,8 +17,8 @@ func TestCanDeferUploadFinalizationRequiresDurablePlainStaging(t *testing.T) {
 		{PartNo: 2, PartId: 0, Size: 6},
 	}
 	stages := []models.UploadStage{
-		{PartNo: 1, Size: 5},
-		{PartNo: 2, Size: 6},
+		{PartNo: 1, StageKey: "part-1", Size: 5},
+		{PartNo: 2, StageKey: "part-2", Size: 6},
 	}
 
 	if !canDeferUploadFinalization(true, false, 11, false, true, uploads, stages) {
