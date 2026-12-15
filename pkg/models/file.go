@@ -20,6 +20,7 @@ type File struct {
 	Starred          *bool                          `gorm:"default:false"`
 	UserId           int64                          `gorm:"type:bigint;not null"`
 	Status           string                         `gorm:"type:text"`
+	UploadState      *string                        `gorm:"type:text"`
 	ParentId         *string                        `gorm:"type:uuid;index"`
 	Parts            *datatypes.JSONSlice[api.Part] `gorm:"type:jsonb"`
 	ChannelId        *int64                         `gorm:"type:bigint"`
@@ -44,6 +45,18 @@ func (f *File) ValidateStream() error {
 	}
 	if *f.Size == 0 {
 		return nil
+	}
+	if f.UploadState != nil {
+		switch *f.UploadState {
+		case "accepted", "finalizing", "failed":
+			if !f.IsEncrypted() {
+				return nil
+			}
+			return ErrInvalidFile
+		case "completed":
+		default:
+			return ErrInvalidFile
+		}
 	}
 	if f.ChannelId == nil || *f.ChannelId == 0 || f.Parts == nil || len(*f.Parts) == 0 {
 		return ErrInvalidFile

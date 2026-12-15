@@ -61,8 +61,8 @@ func TestFilesCreateReconcilesCommittedSessionWithStrayParts(t *testing.T) {
 	require.NoError(t, db.Create(&stray).Error)
 
 	a := &apiService{db: db, cnf: &config.ServerCmdConfig{}, lookupFileParts: testPayloadLookup}
-	req := &api.File{
-		Name: "complete.flac", Type: api.FileTypeFile,
+	req := &api.FileCreate{
+		Name: "complete.flac", Type: api.FileCreateTypeFile,
 		ParentId: api.NewOptString(parent), Size: api.NewOptInt64(size),
 		UploadId:  api.NewOptString("complete-session"),
 		ChannelId: api.NewOptInt64(-1001234567890),

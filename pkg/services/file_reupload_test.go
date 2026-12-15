@@ -55,8 +55,8 @@ func TestReuploadReplacesBrokenPayloadAndClearsCaches(t *testing.T) {
 	require.NoError(t, cacher.Set(ctx, cache.KeyFileMessages(broken.ID), []types.Part{{ID: 777, Size: 100}}, time.Hour))
 	location := cache.KeyFileLocation("test", "bot", broken.ID, 777)
 	require.NoError(t, cacher.Set(ctx, location, "stale", time.Hour))
-	req := &api.File{
-		Name: broken.Name, Type: api.FileTypeFile, ParentId: api.NewOptString(parent),
+	req := &api.FileCreate{
+		Name: broken.Name, Type: api.FileCreateTypeFile, ParentId: api.NewOptString(parent),
 		Size: api.NewOptInt64(100), ChannelId: api.NewOptInt64(54321),
 		UploadId: api.NewOptString("repair"), Encrypted: api.NewOptBool(false),
 	}
