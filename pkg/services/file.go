@@ -379,17 +379,32 @@ func (a *apiService) FilesCreate(ctx context.Context, fileIn *api.File) (*api.Fi
 	fileDB.UserId = userId
 	fileDB.Status = "active"
 	fileDB.Encrypted = utils.Ptr(fileIn.Encrypted.Value)
-	if fileIn.UpdatedAt.IsSet() && !fileIn.UpdatedAt.Value.IsZero() {
-		fileDB.UpdatedAt = utils.Ptr(fileIn.UpdatedAt.Value)
-	} else {
-		fileDB.UpdatedAt = utils.Ptr(time.Now().UTC())
-	}
+	fileDB.UpdatedAt = utils.Ptr(time.Now().UTC())
 
 	switch fileIn.Type {
 	case api.FileTypeFolder:
 		fileDB.MimeType = "drive/folder"
 		fileDB.Parts = nil
 	case api.FileTypeFile:
+		// Idempotent replay of a durably accepted session returns the pending
+		// file instead of enqueueing the same upload twice.
+		if fileIn.UploadId.Value != "" {
+			var pendingJob models.UploadFinalization
+			err := a.db.WithContext(ctx).
+				Where("user_id = ? AND upload_id = ? AND status <> ?", userId, fileIn.UploadId.Value, "completed").
+				First(&pendingJob).Error
+			if err == nil {
+				var pendingFile models.File
+				if err := a.db.WithContext(ctx).Where("id = ? AND user_id = ?", pendingJob.FileId, userId).First(&pendingFile).Error; err != nil {
+					return nil, &apiError{err: err}
+				}
+				return mapper.ToFileOut(pendingFile), nil
+			}
+			if !errors.Is(err, gorm.ErrRecordNotFound) {
+				return nil, &apiError{err: err}
+			}
+		}
+
 		// Idempotent replay: if this session was already committed to an
 		// active file and has no live parts, return that file instead of a
 		// 409. A 409 makes the client retry the whole upload, which is what

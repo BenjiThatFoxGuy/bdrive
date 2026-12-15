@@ -65,3 +65,17 @@ type UploadCommit struct {
 	Parts     datatypes.JSONSlice[CommittedPart] `gorm:"type:jsonb;not null"`
 	CreatedAt time.Time                          `gorm:"default:timezone('utc'::text, now())"`
 }
+
+type UploadFinalization struct {
+	UserId        int64     `gorm:"type:bigint;primaryKey"`
+	UploadId      string    `gorm:"type:text;primaryKey"`
+	FileId        string    `gorm:"type:uuid;not null;index"`
+	Status        string    `gorm:"type:text;not null"`
+	Attempts      int       `gorm:"not null;default:0"`
+	NextAttemptAt time.Time `gorm:"not null"`
+	LastError     string    `gorm:"type:text;not null;default:''"`
+	CreatedAt     time.Time `gorm:"default:timezone('utc'::text, now())"`
+	UpdatedAt     time.Time `gorm:"autoUpdateTime"`
+}
+
+func (UploadFinalization) TableName() string { return "teldrive.upload_finalizations" }
