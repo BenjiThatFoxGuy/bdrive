@@ -337,7 +337,7 @@ func (a *apiService) FilesCopy(ctx context.Context, req *api.FileCopy, params ap
 	return mapper.ToFileOut(dbFile), nil
 }
 
-func (a *apiService) FilesCreate(ctx context.Context, fileIn *api.File) (*api.File, error) {
+func (a *apiService) FilesCreate(ctx context.Context, fileIn *api.FileCreate) (*api.File, error) {
 	userId := auth.GetUser(ctx)
 
 	var (
@@ -382,10 +382,10 @@ func (a *apiService) FilesCreate(ctx context.Context, fileIn *api.File) (*api.Fi
 	fileDB.UpdatedAt = utils.Ptr(time.Now().UTC())
 
 	switch fileIn.Type {
-	case api.FileTypeFolder:
+	case api.FileCreateTypeFolder:
 		fileDB.MimeType = "drive/folder"
 		fileDB.Parts = nil
-	case api.FileTypeFile:
+	case api.FileCreateTypeFile:
 		// Idempotent replay of a durably accepted session returns the pending
 		// file instead of enqueueing the same upload twice.
 		if fileIn.UploadId.Value != "" {
