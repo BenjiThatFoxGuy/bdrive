@@ -71,10 +71,14 @@ var sessionAdmission = admission.New(1, 2, time.Now)
 func VerifyUser(ctx context.Context, db *gorm.DB, cacher cache.Cacher, secret, authCookie string) (*types.JWTClaims, error) {
 	return verifyUser(ctx, secret, authCookie, func(ctx context.Context, hash string) (*models.Session, error) {
 		return GetSessionByHash(ctx, db, cacher, hash)
+	}, func(ctx context.Context, token string, claims *types.JWTClaims) error {
+		return verifyAPIKeyRecord(ctx, db, token, claims)
 	})
 }
 
-func verifyUser(ctx context.Context, secret, authCookie string, lookup func(context.Context, string) (*models.Session, error)) (*types.JWTClaims, error) {
+type apiKeyVerifier func(context.Context, string, *types.JWTClaims) error
+
+func verifyUser(ctx context.Context, secret, authCookie string, lookup func(context.Context, string) (*models.Session, error), apiKeyVerifiers ...apiKeyVerifier) (*types.JWTClaims, error) {
 	claims, err := Decode(secret, authCookie)
 	if err != nil {
 		return nil, err
@@ -82,6 +86,20 @@ func verifyUser(ctx context.Context, secret, authCookie string, lookup func(cont
 	id, err := strconv.ParseInt(claims.Subject, 10, 64)
 	if err != nil || id <= 0 {
 		return nil, errors.New("invalid token subject")
+	}
+	if claims.ID != "" {
+		if len(apiKeyVerifiers) == 0 || apiKeyVerifiers[0] == nil {
+			return nil, errors.New("invalid API key")
+		}
+		if err := apiKeyVerifiers[0](ctx, authCookie, claims); err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return nil, errors.New("invalid API key")
+			}
+			if errors.Is(err, context.Canceled) {
+				return nil, err
+			}
+			return nil, fmt.Errorf("%w: %w", ErrUnavailable, err)
+		}
 	}
 	session, err := lookup(ctx, claims.Hash)
 	if err != nil {
@@ -185,6 +203,8 @@ func WithClaims(ctx context.Context, claims *types.JWTClaims) context.Context {
 // server, so its security handler never runs for them; this is what lets them
 // resolve the caller the same way.
 func FromRequest(ctx context.Context, db *gorm.DB, cacher cache.Cacher, secret string, r *http.Request) (context.Context, error) {
+	metadata := requestMetadataFrom(r)
+	ctx = WithRequestMetadata(ctx, metadata.ip, metadata.userAgent)
 	token := ""
 	if c, err := r.Cookie("access_token"); err == nil {
 		token = c.Value
