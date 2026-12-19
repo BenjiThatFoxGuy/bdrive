@@ -1395,6 +1395,9 @@ func (a *apiService) streamZip(ctx context.Context, userId int64, tgSession stri
 	if err != nil {
 		return nil, &apiError{err: err}
 	}
+	if a.useUserAccount(ctx, false) {
+		tokens = nil
+	}
 	if limit := a.cnf.TG.Stream.BotsLimit; limit > 0 && len(tokens) > limit {
 		tokens = tokens[:limit]
 	}
@@ -2216,6 +2219,9 @@ func (e *extendedService) FilesStream(w http.ResponseWriter, r *http.Request, fi
 		writeStreamError(w, err)
 		return
 	}
+	if e.api.useUserAccount(ctx, false) {
+		tokens = nil
+	}
 	if limit := e.api.cnf.TG.Stream.BotsLimit; limit > 0 && len(tokens) > limit {
 		tokens = tokens[:limit]
 	}
@@ -2306,6 +2312,9 @@ func (e *extendedService) servePSDAsPNG(w http.ResponseWriter, r *http.Request, 
 		logger.Error("psd.bots_fetch_failed", zap.Error(err))
 		http.Error(w, "failed to get bots", http.StatusInternalServerError)
 		return
+	}
+	if e.api.useUserAccount(ctx, false) {
+		tokens = nil
 	}
 	if limit := e.api.cnf.TG.Stream.BotsLimit; limit > 0 && len(tokens) > limit {
 		tokens = tokens[:limit]

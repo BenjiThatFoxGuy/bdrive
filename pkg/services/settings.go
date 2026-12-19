@@ -8,6 +8,7 @@ import (
 	"github.com/tgdrive/teldrive/internal/auth"
 	"github.com/tgdrive/teldrive/pkg/models"
 	"gorm.io/datatypes"
+	"gorm.io/gorm"
 )
 
 // ThumbnailSettingsResponse is the JSON shape for thumbnail/resizer settings.
@@ -24,6 +25,8 @@ func (a *apiService) SettingsRouter() chi.Router {
 
 	r.Get("/thumbnail", a.handleGetThumbnailSettings)
 	r.Put("/thumbnail", a.handlePutThumbnailSettings)
+	r.Get("/telegram", a.handleGetTelegramAccountSettings)
+	r.Put("/telegram", a.handlePutTelegramAccountSettings)
 
 	return r
 }
@@ -73,4 +76,44 @@ func (a *apiService) handlePutThumbnailSettings(w http.ResponseWriter, r *http.R
 
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(req)
+}
+
+func (a *apiService) handleGetTelegramAccountSettings(w http.ResponseWriter, r *http.Request) {
+	var setting models.InstanceSettings
+	resp := models.TelegramAccountConfig{}
+	result := a.db.WithContext(r.Context()).Where("key = ?", "telegram-account").First(&setting)
+	if result.Error == nil {
+		_ = json.Unmarshal(setting.Value, &resp)
+	} else if result.Error != gorm.ErrRecordNotFound {
+		http.Error(w, `{"error":"failed to load settings"}`, http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(resp)
+}
+
+func (a *apiService) handlePutTelegramAccountSettings(w http.ResponseWriter, r *http.Request) {
+	ctx, err := auth.FromRequest(r.Context(), a.db, a.cache, a.cnf.JWT.Secret, r)
+	if err != nil || auth.GetUser(ctx) == 0 {
+		http.Error(w, `{"error":"unauthorized"}`, http.StatusUnauthorized)
+		return
+	}
+	var req models.TelegramAccountConfig
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		http.Error(w, `{"error":"invalid request body"}`, http.StatusBadRequest)
+		return
+	}
+	valueBytes, err := json.Marshal(req)
+	if err != nil {
+		http.Error(w, `{"error":"invalid request body"}`, http.StatusBadRequest)
+		return
+	}
+	setting := models.InstanceSettings{Key: "telegram-account", Value: datatypes.JSON(valueBytes)}
+	result := a.db.WithContext(r.Context()).Where("key = ?", setting.Key).Assign(setting).FirstOrCreate(&setting)
+	if result.Error != nil {
+		http.Error(w, `{"error":"failed to save settings"}`, http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(req)
 }

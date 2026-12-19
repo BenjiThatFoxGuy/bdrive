@@ -207,26 +207,12 @@ func (a *apiService) prepareEncryption(params *api.UploadsUploadParams, fileStre
 }
 
 func (a *apiService) getUploadClient(ctx context.Context, userId int64) (*telegram.Client, string, int, string, error) {
-	tokens, err := a.channelManager.BotTokens(ctx, userId)
+	client, token, index, err := a.telegramClient(ctx, userId, tgc.BotOpUpload)
 	if err != nil {
 		return nil, "", 0, "", err
 	}
-
-	if len(tokens) == 0 {
-		client, err := tgc.AuthClient(ctx, &a.cnf.TG, auth.GetJWTUser(ctx).TgSession)
-		if err != nil {
-			return nil, "", 0, "", err
-		}
-		return client, "", 0, strconv.FormatInt(userId, 10), nil
-	}
-
-	token, index, err := a.botSelector.Next(ctx, tgc.BotOpUpload, userId, tokens)
-	if err != nil {
-		return nil, "", 0, "", err
-	}
-	client, err := tgc.BotClient(ctx, a.db, a.cache, &a.cnf.TG, token)
-	if err != nil {
-		return nil, "", 0, "", err
+	if token == "" {
+		return client, "", index, strconv.FormatInt(userId, 10), nil
 	}
 	return client, token, index, strings.Split(token, ":")[0], nil
 }

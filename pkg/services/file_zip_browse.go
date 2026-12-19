@@ -171,6 +171,9 @@ func (e *extendedService) downloadFullFile(ctx context.Context, file *models.Fil
 	if err != nil {
 		return nil, fmt.Errorf("fetch bots: %w", err)
 	}
+	if e.api.useUserAccount(ctx, false) {
+		tokens = nil
+	}
 	if limit := e.api.cnf.TG.Stream.BotsLimit; limit > 0 && len(tokens) > limit {
 		tokens = tokens[:limit]
 	}

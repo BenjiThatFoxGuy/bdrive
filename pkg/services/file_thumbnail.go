@@ -359,6 +359,9 @@ func (e *extendedService) resolveStreamClient(ctx context.Context, session *mode
 	if err != nil {
 		return nil, "", "", err
 	}
+	if e.api.useUserAccount(ctx, false) {
+		tokens = nil
+	}
 	if limit := e.api.cnf.TG.Stream.BotsLimit; limit > 0 && len(tokens) > limit {
 		tokens = tokens[:limit]
 	}
