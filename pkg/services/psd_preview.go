@@ -124,18 +124,25 @@ func (e *extendedService) spoolPSDPreview(ctx context.Context, f *models.File, s
 		err = copySource(cached)
 		_ = cached.Close()
 	} else {
-		client, token, botID, clientErr := e.resolveStreamClient(ctx, session)
+		candidates, clientErr := e.resolveStreamClients(ctx, session, false)
 		if clientErr != nil {
 			return nil, clientErr
 		}
-		err = tgc.RunWithAuth(ctx, client, token, func(ctx context.Context) error {
-			r, src, err := e.openForThumbnail(ctx, client, f, botID)
-			if err != nil {
-				return err
+		for i, candidate := range candidates {
+			_ = tmp.Truncate(0)
+			_, _ = tmp.Seek(0, io.SeekStart)
+			err = tgc.RunWithAuth(ctx, candidate.client, candidate.token, func(ctx context.Context) error {
+				r, src, err := e.openForThumbnail(ctx, candidate.client, f, candidate.botID)
+				if err != nil {
+					return err
+				}
+				defer src.Close()
+				return copySource(r)
+			})
+			if err == nil || i == len(candidates)-1 || errors.Is(err, context.Canceled) {
+				break
 			}
-			defer src.Close()
-			return copySource(r)
-		})
+		}
 	}
 	if err != nil {
 		return nil, err

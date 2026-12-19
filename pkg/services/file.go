@@ -16,7 +16,6 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/gotd/td/telegram"
 	"github.com/gotd/td/tg"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/tgdrive/teldrive/internal/api"
@@ -1358,13 +1357,21 @@ func (a *apiService) SharesDownloadZipDirect(ctx context.Context, params api.Sha
 	}, nil
 }
 
-// streamZip resolves a Telegram client for userId (using tgSession as the
-// fallback session when the user has no bots configured) and streams files
-// into a zip archive, returning a reader that produces the archive as it's
-// written. tgSession may be empty when neither bots nor a stored session could
-// be found for the owning user, in which case streaming isn't possible.
-// isSingleFolder indicates if we're downloading a single folder, in which case
-// the folder name will be included in the zip paths.
+type zipWriteTracker struct {
+	writer io.Writer
+	wrote  bool
+}
+
+func (w *zipWriteTracker) Write(p []byte) (int, error) {
+	n, err := w.writer.Write(p)
+	if n > 0 {
+		w.wrote = true
+	}
+	return n, err
+}
+
+// streamZip streams selected files into a zip archive. In prefer-user mode it
+// retries with a bot only if the archive has not emitted bytes yet.
 func (a *apiService) streamZip(ctx context.Context, userId int64, tgSession string, files []models.File, selectedIds []string, isSingleFolder bool) (io.Reader, error) {
 	// Each archive holds a Telegram client for as long as it takes to stream,
 	// which can be the full write timeout. Turn away the excess rather than
@@ -1391,43 +1398,12 @@ func (a *apiService) streamZip(ctx context.Context, userId int64, tgSession stri
 		}
 	}()
 
-	tokens, err := a.channelManager.BotTokens(ctx, userId)
+	candidates, err := a.telegramClientCandidates(ctx, userId, tgc.BotOpStream, a.newMiddlewares(ctx, 5)...)
 	if err != nil {
-		return nil, &apiError{err: err}
-	}
-	if a.useUserAccount(ctx, false) {
-		tokens = nil
-	}
-	if limit := a.cnf.TG.Stream.BotsLimit; limit > 0 && len(tokens) > limit {
-		tokens = tokens[:limit]
-	}
-
-	var client *telegram.Client
-	var token string
-	if len(tokens) == 0 {
 		if tgSession == "" {
-			return nil, &apiError{err: errors.New("no bots configured for this account"), code: http.StatusForbidden}
+			return nil, &apiError{err: errors.New("no Telegram account available for reads"), code: http.StatusForbidden}
 		}
-		client, err = tgc.AuthClient(ctx, &a.cnf.TG, tgSession, a.newMiddlewares(ctx, 5)...)
-		if err != nil {
-			return nil, &apiError{err: err}
-		}
-	} else {
-		token, _, err = a.botSelector.Next(ctx, tgc.BotOpStream, userId, tokens)
-		if err != nil {
-			return nil, &apiError{err: err}
-		}
-		client, err = tgc.BotClient(ctx, a.db, a.cache, &a.cnf.TG, token, a.newMiddlewares(ctx, 5)...)
-		if err != nil {
-			return nil, &apiError{err: err}
-		}
-	}
-
-	botID := strconv.FormatInt(userId, 10)
-	if token != "" {
-		if parts := strings.Split(token, ":"); len(parts) > 0 {
-			botID = parts[0]
-		}
+		return nil, &apiError{err: err}
 	}
 
 	pr, pw := io.Pipe()
@@ -1435,84 +1411,97 @@ func (a *apiService) streamZip(ctx context.Context, userId int64, tgSession stri
 
 	go func() {
 		defer releaseSlot()
-		zw := zip.NewWriter(pw)
 		logger := logging.Component("FILE").With(zap.Int64("user_id", userId))
-
-		err := tgc.RunWithAuth(ctx, client, token, func(ctx context.Context) error {
-			usedNames := make(map[string]int)
-			var folderName string
-			var folderID string
-			if isSingleFolder && len(selectedIds) > 0 {
-				var folder models.File
-				if err := a.db.Where("id = ?", selectedIds[0]).First(&folder).Error; err == nil {
-					folderName = folder.Name
-					folderID = folder.ID
-				}
-			}
-
-			for i := range files {
-				file := &files[i]
-
-				var name string
-				if isSingleFolder && folderName != "" {
-					relativePath, err := a.buildRelativePath(a.db, file.ID, folderID)
-					if err == nil && relativePath != "" {
-						name = fmt.Sprintf("%s/%s", folderName, relativePath)
-					} else {
-						name = fmt.Sprintf("%s/%s", folderName, file.Name)
+		runCandidate := func(candidate telegramClientCandidate, zw *zip.Writer) error {
+			return tgc.RunWithAuth(ctx, candidate.client, candidate.token, func(ctx context.Context) error {
+				usedNames := make(map[string]int)
+				var folderName string
+				var folderID string
+				if isSingleFolder && len(selectedIds) > 0 {
+					var folder models.File
+					if err := a.db.Where("id = ?", selectedIds[0]).First(&folder).Error; err == nil {
+						folderName = folder.Name
+						folderID = folder.ID
 					}
-				} else {
-					name = file.Name
 				}
 
-				if n, seen := usedNames[name]; seen {
-					usedNames[name] = n + 1
-					ext := strings.LastIndex(name, ".")
-					if ext > 0 {
-						name = fmt.Sprintf("%s (%d)%s", name[:ext], n+1, name[ext:])
+				for i := range files {
+					file := &files[i]
+
+					var name string
+					if isSingleFolder && folderName != "" {
+						relativePath, err := a.buildRelativePath(a.db, file.ID, folderID)
+						if err == nil && relativePath != "" {
+							name = fmt.Sprintf("%s/%s", folderName, relativePath)
+						} else {
+							name = fmt.Sprintf("%s/%s", folderName, file.Name)
+						}
 					} else {
-						name = fmt.Sprintf("%s (%d)", name, n+1)
+						name = file.Name
 					}
-				} else {
-					usedNames[name] = 0
-				}
 
-				if file.Size == nil || *file.Size == 0 {
-					if _, err := zw.Create(name); err != nil {
+					if n, seen := usedNames[name]; seen {
+						usedNames[name] = n + 1
+						ext := strings.LastIndex(name, ".")
+						if ext > 0 {
+							name = fmt.Sprintf("%s (%d)%s", name[:ext], n+1, name[ext:])
+						} else {
+							name = fmt.Sprintf("%s (%d)", name, n+1)
+						}
+					} else {
+						usedNames[name] = 0
+					}
+
+					if file.Size == nil || *file.Size == 0 {
+						if _, err := zw.Create(name); err != nil {
+							return err
+						}
+						continue
+					}
+
+					parts, err := getParts(ctx, candidate.client, a.cache, file)
+					if err != nil {
+						logger.Error("zip.parts_fetch_failed", zap.String("file_id", file.ID), zap.Error(err))
 						return err
 					}
-					continue
-				}
 
-				parts, err := getParts(ctx, client, a.cache, file)
-				if err != nil {
-					logger.Error("zip.parts_fetch_failed", zap.String("file_id", file.ID), zap.Error(err))
-					return err
-				}
+					lr, err := reader.NewReader(ctx, candidate.client.API(), a.cache, file, parts, 0, *file.Size-1, &a.cnf.TG, candidate.botID)
+					if err != nil {
+						logger.Error("zip.reader_create_failed", zap.String("file_id", file.ID), zap.Error(err))
+						return err
+					}
 
-				lr, err := reader.NewReader(ctx, client.API(), a.cache, file, parts, 0, *file.Size-1, &a.cnf.TG, botID)
-				if err != nil {
-					logger.Error("zip.reader_create_failed", zap.String("file_id", file.ID), zap.Error(err))
-					return err
-				}
+					zf, err := zw.CreateHeader(&zip.FileHeader{
+						Name:   name,
+						Method: zipCompressionMethod(name),
+					})
+					if err != nil {
+						lr.Close()
+						return err
+					}
 
-				zf, err := zw.CreateHeader(&zip.FileHeader{
-					Name:   name,
-					Method: zipCompressionMethod(name),
-				})
-				if err != nil {
+					_, err = io.Copy(zf, lr)
 					lr.Close()
-					return err
+					if err != nil {
+						return err
+					}
 				}
-
-				_, err = io.Copy(zf, lr)
-				lr.Close()
-				if err != nil {
-					return err
-				}
+				return nil
+			})
+		}
+		var err error
+		for i, candidate := range candidates {
+			tracker := &zipWriteTracker{writer: pw}
+			zw := zip.NewWriter(tracker)
+			err = runCandidate(candidate, zw)
+			if err == nil {
+				err = zw.Close()
 			}
-			return nil
-		})
+			if err == nil || tracker.wrote || i == len(candidates)-1 || errors.Is(err, context.Canceled) {
+				break
+			}
+			logger.Warn("zip.read_fallback", zap.Error(err))
+		}
 
 		// Only finish the archive when every file made it. Closing the writer
 		// after a failure would emit a central directory covering whatever was
@@ -1522,8 +1511,6 @@ func (a *apiService) streamZip(ctx context.Context, userId int64, tgSession stri
 		// download unambiguously broken instead.
 		if err != nil {
 			logger.Error("zip.stream_failed", zap.Error(err))
-		} else if cerr := zw.Close(); cerr != nil {
-			err = cerr
 		}
 		pw.CloseWithError(err)
 	}()
@@ -2213,74 +2200,53 @@ func (e *extendedService) FilesStream(w http.ResponseWriter, r *http.Request, fi
 		return
 	}
 
-	tokens, err := e.api.channelManager.BotTokens(ctx, session.UserId)
-	if err != nil {
-		setupFailed = true
-		writeStreamError(w, err)
-		return
-	}
-	if e.api.useUserAccount(ctx, false) {
-		tokens = nil
-	}
-	if limit := e.api.cnf.TG.Stream.BotsLimit; limit > 0 && len(tokens) > limit {
-		tokens = tokens[:limit]
-	}
-	var client *telegram.Client
-	var token string
-	// Streaming setup is already admission-limited. Do not layer reconnect,
-	// flood-wait, or five-attempt recovery loops onto every mount request.
+	// Streaming setup is already admission-limited. Keep the per-client middleware light.
 	middlewares := tgc.NewMiddleware(&e.api.cnf.TG, tgc.WithRetry(1), tgc.WithRateLimit())
-	if len(tokens) == 0 {
-		if session.Session == "" {
-			http.Error(w, "Telegram session unavailable; sign in again", http.StatusForbidden)
-			return
-		}
-		client, err = tgc.AuthClient(ctx, &e.api.cnf.TG, session.Session, middlewares...)
-	} else {
-		token, _, err = e.api.botSelector.Next(ctx, tgc.BotOpStream, session.UserId, tokens)
-		if err == nil {
-			client, err = tgc.BotClient(ctx, e.api.db, e.api.cache, &e.api.cnf.TG, token, middlewares...)
-		}
-	}
+	candidates, err := e.api.telegramClientCandidates(ctx, session.UserId, tgc.BotOpStream, middlewares...)
 	if err != nil {
 		setupFailed = streamStatus(err) == 503
 		logger.Error("stream.client_failed", zap.Error(err))
 		writeStreamError(w, err)
 		return
 	}
-	botID := strconv.FormatInt(session.UserId, 10)
-	if token != "" {
-		botID = strings.Split(token, ":")[0]
+	var committed bool
+	for i, candidate := range candidates {
+		committed, err = writeStream(ctx, w, status, contentLength,
+			func(ctx context.Context, f func(context.Context) error) error {
+				return tgc.RunWithAuth(ctx, candidate.client, candidate.token, f)
+			},
+			func(ctx context.Context) (io.ReadCloser, error) {
+				// Already cached locally: serve the range without touching Telegram.
+				if cached, ok := e.openCachedFile(fileId, start, contentLength); ok {
+					return cached, nil
+				}
+				parts, err := getParts(ctx, candidate.client, e.api.cache, file)
+				if err != nil {
+					return nil, err
+				}
+				lr, err := reader.NewReader(ctx, candidate.client.API(), e.api.cache, file, parts, start, end, &e.api.cnf.TG, candidate.botID)
+				if err != nil {
+					return nil, err
+				}
+				// Only a whole-file read can populate the cache: a partial read would
+				// store a truncated entry.
+				if start != 0 || end != *file.Size-1 || e.api.fileCache == nil || !e.api.fileCache.Enabled() {
+					return lr, nil
+				}
+				cacheWriter, err := e.api.fileCache.Store(fileId, *file.Size)
+				if err != nil {
+					// ErrSkipped (too large) and friends: just stream it.
+					return lr, nil
+				}
+				return &cacheTeeCloser{Reader: io.TeeReader(lr, cacheWriter), src: lr, cache: cacheWriter}, nil
+			}, prepare, logger)
+		if err == nil || committed {
+			break
+		}
+		if i < len(candidates)-1 {
+			logger.Warn("stream.read_fallback", zap.Error(err))
+		}
 	}
-	committed, err := writeStream(ctx, w, status, contentLength,
-		func(ctx context.Context, f func(context.Context) error) error {
-			return tgc.RunWithAuth(ctx, client, token, f)
-		},
-		func(ctx context.Context) (io.ReadCloser, error) {
-			// Already cached locally: serve the range without touching Telegram.
-			if cached, ok := e.openCachedFile(fileId, start, contentLength); ok {
-				return cached, nil
-			}
-			parts, err := getParts(ctx, client, e.api.cache, file)
-			if err != nil {
-				return nil, err
-			}
-			lr, err := reader.NewReader(ctx, client.API(), e.api.cache, file, parts, start, end, &e.api.cnf.TG, botID)
-			if err != nil {
-				return nil, err
-			}
-			// Only a whole-file read can populate the cache: a partial read would
-			// store a truncated entry.
-			if start != 0 || end != *file.Size-1 || e.api.fileCache == nil || !e.api.fileCache.Enabled() {
-				return lr, nil
-			}
-			cacheWriter, err := e.api.fileCache.Store(fileId, *file.Size)
-			if err != nil {
-				// ErrSkipped (too large) and friends: just stream it.
-				return lr, nil
-			}
-			return &cacheTeeCloser{Reader: io.TeeReader(lr, cacheWriter), src: lr, cache: cacheWriter}, nil
-		}, prepare, logger)
 	if err != nil {
 		logger.Error("stream.failed", zap.Error(err), zap.Bool("committed", committed))
 		setupFailed = streamStatus(err) == 503 && !errors.Is(err, context.Canceled)
@@ -2307,87 +2273,46 @@ func (e *extendedService) servePSDAsPNG(w http.ResponseWriter, r *http.Request, 
 		return
 	}
 
-	tokens, err := e.api.channelManager.BotTokens(ctx, session.UserId)
-	if err != nil {
-		logger.Error("psd.bots_fetch_failed", zap.Error(err))
-		http.Error(w, "failed to get bots", http.StatusInternalServerError)
-		return
-	}
-	if e.api.useUserAccount(ctx, false) {
-		tokens = nil
-	}
-	if limit := e.api.cnf.TG.Stream.BotsLimit; limit > 0 && len(tokens) > limit {
-		tokens = tokens[:limit]
-	}
-
-	var (
-		client *telegram.Client
-		token  string
-	)
-	if len(tokens) == 0 {
-		client, err = tgc.AuthClient(ctx, &e.api.cnf.TG, session.Session, e.api.newMiddlewares(ctx, 5)...)
-	} else {
-		token, _, err = e.api.botSelector.Next(ctx, tgc.BotOpStream, session.UserId, tokens)
-		if err == nil {
-			client, err = tgc.BotClient(ctx, e.api.db, e.api.cache, &e.api.cnf.TG, token, e.api.newMiddlewares(ctx, 5)...)
-		}
-	}
+	candidates, err := e.api.telegramClientCandidates(ctx, session.UserId, tgc.BotOpStream, e.api.newMiddlewares(ctx, 5)...)
 	if err != nil {
 		logger.Error("psd.client_failed", zap.Error(err))
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-
-	botID := strconv.FormatInt(session.UserId, 10)
-	if token != "" {
-		if parts := strings.Split(token, ":"); len(parts) > 0 {
-			botID = parts[0]
+	var png *bytes.Buffer
+	for i, candidate := range candidates {
+		err = tgc.RunWithAuth(ctx, candidate.client, candidate.token, func(ctx context.Context) error {
+			fileParts, err := getParts(ctx, candidate.client, e.api.cache, file)
+			if err != nil {
+				return err
+			}
+			lr, err := reader.NewReader(ctx, candidate.client.API(), e.api.cache, file, fileParts, 0, *file.Size-1, &e.api.cnf.TG, candidate.botID)
+			if err != nil {
+				return err
+			}
+			defer lr.Close()
+			png, err = psdconv.ToPNG(ctx, lr)
+			return err
+		})
+		if err == nil {
+			break
 		}
-	}
-
-	// Download the full PSD and convert in a separate goroutine, piping the
-	// result back to the response writer through a channel.
-	type result struct {
-		buf *bytes.Buffer
-		err error
-	}
-	ch := make(chan result, 1)
-
-	tgc.RunWithAuth(ctx, client, token, func(ctx context.Context) error {
-		fileParts, err := getParts(ctx, client, e.api.cache, file)
-		if err != nil {
-			ch <- result{nil, err}
-			return nil
+		if i < len(candidates)-1 && !errors.Is(err, context.Canceled) {
+			logger.Warn("psd.read_fallback", zap.Error(err))
+			continue
 		}
-
-		lr, err := reader.NewReader(ctx, client.API(), e.api.cache, file, fileParts, 0, *file.Size-1, &e.api.cnf.TG, botID)
-		if err != nil {
-			ch <- result{nil, err}
-			return nil
-		}
-		defer lr.Close()
-
-		go func() {
-			buf, convErr := psdconv.ToPNG(ctx, lr)
-			ch <- result{buf, convErr}
-		}()
-		return nil
-	})
-
-	res := <-ch
-	if res.err != nil {
-		logger.Error("psd.convert_failed", zap.Error(res.err))
-		http.Error(w, "PSD conversion failed: "+res.err.Error(), http.StatusInternalServerError)
+		logger.Error("psd.convert_failed", zap.Error(err))
+		http.Error(w, "PSD conversion failed: "+err.Error(), http.StatusInternalServerError)
 		return
 	}
 
 	pngName := strings.TrimSuffix(file.Name, filepath.Ext(file.Name)) + ".png"
 	w.Header().Set("Content-Type", "image/png")
-	w.Header().Set("Content-Length", strconv.Itoa(res.buf.Len()))
+	w.Header().Set("Content-Length", strconv.Itoa(png.Len()))
 	w.Header().Set("Content-Disposition", mime.FormatMediaType("inline", map[string]string{"filename": pngName}))
 	w.Header().Set("Cache-Control", "public, max-age=86400")
 	w.WriteHeader(http.StatusOK)
-	io.Copy(w, res.buf)
+	io.Copy(w, png)
 }
 
 func (e *extendedService) SharesStream(w http.ResponseWriter, r *http.Request, shareId, fileId string) {

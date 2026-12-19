@@ -80,13 +80,17 @@ func (a *apiService) handlePutThumbnailSettings(w http.ResponseWriter, r *http.R
 
 func (a *apiService) handleGetTelegramAccountSettings(w http.ResponseWriter, r *http.Request) {
 	var setting models.InstanceSettings
-	resp := models.TelegramAccountConfig{}
+	resp := models.TelegramAccountConfig{ReadMode: models.TelegramAccountBotsOnly, WriteMode: models.TelegramAccountBotsOnly}
 	result := a.db.WithContext(r.Context()).Where("key = ?", "telegram-account").First(&setting)
 	if result.Error == nil {
 		_ = json.Unmarshal(setting.Value, &resp)
 	} else if result.Error != gorm.ErrRecordNotFound {
 		http.Error(w, `{"error":"failed to load settings"}`, http.StatusInternalServerError)
 		return
+	}
+	resp.Normalize()
+	if !resp.Valid() {
+		resp = models.TelegramAccountConfig{ReadMode: models.TelegramAccountBotsOnly, WriteMode: models.TelegramAccountBotsOnly}
 	}
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(resp)
@@ -101,6 +105,11 @@ func (a *apiService) handlePutTelegramAccountSettings(w http.ResponseWriter, r *
 	var req models.TelegramAccountConfig
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		http.Error(w, `{"error":"invalid request body"}`, http.StatusBadRequest)
+		return
+	}
+	req.Normalize()
+	if !req.Valid() {
+		http.Error(w, `{"error":"invalid account routing mode"}`, http.StatusBadRequest)
 		return
 	}
 	valueBytes, err := json.Marshal(req)

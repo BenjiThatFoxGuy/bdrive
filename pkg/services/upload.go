@@ -11,8 +11,6 @@ import (
 	"fmt"
 	"io"
 	"sort"
-	"strconv"
-	"strings"
 	"time"
 
 	"github.com/tgdrive/teldrive/internal/api"
@@ -24,7 +22,6 @@ import (
 	"github.com/tgdrive/teldrive/internal/tgc"
 	"go.uber.org/zap"
 
-	"github.com/gotd/td/telegram"
 	"github.com/gotd/td/telegram/message"
 	"github.com/gotd/td/telegram/uploader"
 	"github.com/gotd/td/tg"
@@ -204,17 +201,6 @@ func (a *apiService) prepareEncryption(params *api.UploadsUploadParams, fileStre
 		return nil, 0, "", err
 	}
 	return fileStream, fileSize, salt, nil
-}
-
-func (a *apiService) getUploadClient(ctx context.Context, userId int64) (*telegram.Client, string, int, string, error) {
-	client, token, index, err := a.telegramClient(ctx, userId, tgc.BotOpUpload)
-	if err != nil {
-		return nil, "", 0, "", err
-	}
-	if token == "" {
-		return client, "", index, strconv.FormatInt(userId, 10), nil
-	}
-	return client, token, index, strings.Split(token, ":")[0], nil
 }
 
 func (a *apiService) uploadToTelegram(ctx context.Context, client *tg.Client, channelId int64, params *api.UploadsUploadParams, fileStream io.Reader, fileSize int64, logger *zap.Logger) (*tg.Message, error) {
@@ -406,43 +392,36 @@ func (a *apiService) UploadsUpload(ctx context.Context, req *api.UploadsUploadRe
 		channelId = params.ChannelId.Value
 	}
 
-	client, token, index, channelUser, err := a.getUploadClient(ctx, userId)
+	candidates, err := a.telegramClientCandidates(ctx, userId, tgc.BotOpUpload)
 	if err != nil {
 		return nil, &apiError{err: err}
 	}
-
-	logger.Debug("upload.started", zap.String("bot", channelUser), zap.Int("bot_no", index), zap.Int64("size", params.ContentLength))
-
-	uploadPool := pool.NewPool(client, int64(a.cnf.TG.PoolSize), a.newMiddlewares(ctx, a.cnf.TG.Uploads.MaxRetries)...)
-	defer func() { uploadPool.Close() }()
-
 	var out api.UploadPart
-	// Compute BLAKE3 block hashes on plaintext BEFORE encryption
-	var blockHasher *hash.BlockHasher
-	var reader io.Reader = req.Content.Data
+	err = runTelegramWithAuthFallback(ctx, candidates, func(ctx context.Context, candidate telegramClientCandidate) error {
+		logger.Debug("upload.started", zap.String("bot", candidate.botID), zap.Int("bot_no", candidate.index), zap.Int64("size", params.ContentLength))
+		uploadPool := pool.NewPool(candidate.client, int64(a.cnf.TG.PoolSize), a.newMiddlewares(ctx, a.cnf.TG.Uploads.MaxRetries)...)
+		defer uploadPool.Close()
 
-	if params.Hashing.Value {
-		blockHasher = hash.NewBlockHasher()
-		reader = io.TeeReader(req.Content.Data, blockHasher)
-	}
-
-	err = tgc.RunWithAuth(ctx, client, token, func(ctx context.Context) error {
-
-		client := uploadPool.Default(ctx)
+		// Re-create the plaintext hasher and reader on each candidate. The
+		// fallback helper only retries before this callback, so no body bytes
+		// have been consumed when a bot is selected after user auth failure.
+		var blockHasher *hash.BlockHasher
+		var reader io.Reader = req.Content.Data
+		if params.Hashing.Value {
+			blockHasher = hash.NewBlockHasher()
+			reader = io.TeeReader(req.Content.Data, blockHasher)
+		}
 
 		fileStream, fileSize, salt, err := a.prepareEncryption(&params, reader, params.ContentLength, logger)
 		if err != nil {
 			return err
 		}
-
+		client := uploadPool.Default(ctx)
 		message, err := a.uploadToTelegram(ctx, client, channelId, &params, fileStream, fileSize, logger)
-
 		if err != nil {
 			return err
 		}
-
 		doc, ok := msgDocument(message)
-
 		if !ok || (doc.Size == 0 && doc.Size != fileSize) {
 			return ErrUploadFailed
 		}
@@ -451,31 +430,18 @@ func (a *apiService) UploadsUpload(ctx context.Context, req *api.UploadsUploadRe
 		if blockHasher != nil {
 			blockHashes = blockHasher.Sum()
 		}
-
 		partUpload := &models.Upload{
-			Name:        params.PartName,
-			UploadId:    params.ID,
-			PartId:      message.ID,
-			ChannelId:   channelId,
-			Size:        fileSize,
-			PartNo:      params.PartNo,
-			UserId:      userId,
-			Encrypted:   params.Encrypted.Value,
-			Salt:        salt,
+			Name: params.PartName, UploadId: params.ID, PartId: message.ID,
+			ChannelId: channelId, Size: fileSize, PartNo: params.PartNo,
+			UserId: userId, Encrypted: params.Encrypted.Value, Salt: salt,
 			BlockHashes: blockHashes,
 		}
-
 		if err := a.db.Create(partUpload).Error; err != nil {
 			return err
 		}
-
 		out = api.UploadPart{
-			Name:      partUpload.Name,
-			PartId:    partUpload.PartId,
-			ChannelId: partUpload.ChannelId,
-			PartNo:    partUpload.PartNo,
-			Size:      partUpload.Size,
-			Encrypted: partUpload.Encrypted,
+			Name: partUpload.Name, PartId: partUpload.PartId, ChannelId: partUpload.ChannelId,
+			PartNo: partUpload.PartNo, Size: partUpload.Size, Encrypted: partUpload.Encrypted,
 		}
 		out.SetSalt(api.NewOptString(partUpload.Salt))
 		return nil
