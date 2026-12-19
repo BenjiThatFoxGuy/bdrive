@@ -16,6 +16,7 @@ import (
 	"github.com/tgdrive/teldrive/internal/reader"
 	"github.com/tgdrive/teldrive/internal/tgc"
 	"github.com/tgdrive/teldrive/pkg/models"
+	"github.com/tgdrive/teldrive/pkg/types"
 	"go.uber.org/zap"
 	"gorm.io/datatypes"
 )
@@ -49,14 +50,23 @@ func (a *apiService) transformFile(ctx context.Context, fileID string, encrypt b
 		return err
 	}
 
-	// Get a client and the old parts.
-	client, token, _, channelUser, err := a.getUploadClient(ctx, userId)
+	// Resolve a write-policy candidate and verify the existing payload against it.
+	candidates, err := a.telegramClientCandidates(ctx, userId, tgc.BotOpUpload)
 	if err != nil {
 		return err
 	}
-	oldParts, err := getParts(ctx, client, a.cache, &file)
-	if err != nil {
-		return err
+	selected := 0
+	var oldParts []types.Part
+	for i, candidate := range candidates {
+		oldParts, err = getParts(ctx, candidate.client, a.cache, &file)
+		if err == nil {
+			selected = i
+			break
+		}
+		if i == len(candidates)-1 {
+			return err
+		}
+		logger.Warn("transform.read_fallback", zap.Error(err))
 	}
 
 	// Determine the plaintext size of each part.
@@ -75,20 +85,21 @@ func (a *apiService) transformFile(ctx context.Context, fileID string, encrypt b
 		totalPlain += size
 	}
 
-	// Read the plaintext as one stream, then slice it back into parts.
-	plainReader, err := reader.NewReader(ctx, client.API(), a.cache, &file, oldParts, 0, totalPlain-1, &a.cnf.TG, channelUser)
-	if err != nil {
-		return err
-	}
-	defer plainReader.Close()
-
 	// Upload with channel fallback: original first, default on any failure.
 	preferredChannel := *file.ChannelId
 	newParts := make([]api.Part, 0, len(partSizes))
 	newChannel := preferredChannel
 	var oldPartIDs []int
 
-	err = tgc.RunWithAuth(ctx, client, token, func(ctx context.Context) error {
+	err = runTelegramWithAuthFallback(ctx, candidates[selected:], func(ctx context.Context, candidate telegramClientCandidate) error {
+		plainReader, err := reader.NewReader(ctx, candidate.client.API(), a.cache, &file, oldParts, 0, totalPlain-1, &a.cnf.TG, candidate.botID)
+		if err != nil {
+			return err
+		}
+		defer plainReader.Close()
+		newChannel = preferredChannel
+		newParts = newParts[:0]
+		oldPartIDs = oldPartIDs[:0]
 		for i, size := range partSizes {
 			buf := make([]byte, size)
 			if _, err := io.ReadFull(plainReader, buf); err != nil {
@@ -119,7 +130,7 @@ func (a *apiService) transformFile(ctx context.Context, fileID string, encrypt b
 			}
 
 			channelID, msgID, upErr := a.uploadWithChannelFallback(
-				ctx, client, userId, newChannel, partData, partSize,
+				ctx, candidate.client, userId, newChannel, partData, partSize,
 				fmt.Sprintf("%s.part%d", file.Name, i), a.cnf.TG.Uploads.Threads,
 			)
 			if upErr != nil {

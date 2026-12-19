@@ -194,7 +194,7 @@ func (e *extendedService) serveCachedThumb(w http.ResponseWriter, r *http.Reques
 		}
 	}
 
-	client, token, botID, err := e.resolveStreamClient(ctx, session)
+	candidates, err := e.resolveStreamClients(ctx, session, false)
 	if err != nil {
 		logger.Error("thumb.client_failed", zap.Error(err))
 		http.Error(w, err.Error(), http.StatusInternalServerError)
@@ -203,37 +203,31 @@ func (e *extendedService) serveCachedThumb(w http.ResponseWriter, r *http.Reques
 
 	var data []byte
 	var dlErr error
-
-	tgc.RunWithAuth(ctx, client, token, func(ctx context.Context) error {
-		enc := thumb.Encrypted
-		chId := thumb.ChannelId
-		syntheticFile := &models.File{
-			ID:        thumb.ID,
-			ChannelId: &chId,
-			Encrypted: &enc,
+	for i, candidate := range candidates {
+		dlErr = tgc.RunWithAuth(ctx, candidate.client, candidate.token, func(ctx context.Context) error {
+			enc := thumb.Encrypted
+			chId := thumb.ChannelId
+			syntheticFile := &models.File{ID: thumb.ID, ChannelId: &chId, Encrypted: &enc}
+			parts := []types.Part{{ID: int64(thumb.MessageId), Size: thumb.Size, Salt: thumb.Salt}}
+			readSize := thumb.Size
+			if thumb.Encrypted {
+				dec, _ := crypt.DecryptedSize(thumb.Size)
+				parts[0].DecryptedSize = dec
+				readSize = dec
+			}
+			lr, err := reader.NewReader(ctx, candidate.client.API(), e.api.cache, syntheticFile, parts, 0, readSize-1, &e.api.cnf.TG, candidate.botID)
+			if err != nil {
+				return err
+			}
+			defer lr.Close()
+			data, err = io.ReadAll(lr)
+			return err
+		})
+		if dlErr == nil || i == len(candidates)-1 || errors.Is(dlErr, context.Canceled) {
+			break
 		}
-
-		parts := []types.Part{{
-			ID:   int64(thumb.MessageId),
-			Size: thumb.Size,
-			Salt: thumb.Salt,
-		}}
-		readSize := thumb.Size
-		if thumb.Encrypted {
-			dec, _ := crypt.DecryptedSize(thumb.Size)
-			parts[0].DecryptedSize = dec
-			readSize = dec
-		}
-
-		lr, err := reader.NewReader(ctx, client.API(), e.api.cache, syntheticFile, parts, 0, readSize-1, &e.api.cnf.TG, botID)
-		if err != nil {
-			dlErr = err
-			return nil
-		}
-		defer lr.Close()
-		data, dlErr = io.ReadAll(lr)
-		return nil
-	})
+		logger.Warn("thumb.read_fallback", zap.Error(dlErr))
+	}
 
 	if dlErr != nil {
 		logger.Error("thumb.download_failed", zap.Error(dlErr))
@@ -287,108 +281,76 @@ func (e *extendedService) generateThumb(w http.ResponseWriter, r *http.Request, 
 
 	// --- MTProto path (encrypted files or URL fallback) ---
 
-	client, token, botID, err := e.resolveStreamClient(ctx, session)
+	candidates, err := e.resolveStreamClients(ctx, session, false)
 	if err != nil {
 		logger.Error("thumb.client_failed", zap.Error(err))
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
 
-	type result struct {
-		jpeg  []byte
-		msgID int
-		err   error
+	var jpegBytes []byte
+	var generationErr error
+	for i, candidate := range candidates {
+		type result struct {
+			jpeg []byte
+			err  error
+		}
+		ch := make(chan result, 1)
+		done := make(chan struct{})
+		generationErr = tgc.RunWithAuth(ctx, candidate.client, candidate.token, func(ctx context.Context) error {
+			go func() {
+				defer close(done)
+				src, closeSrc, err := e.openForThumbnail(ctx, candidate.client, file, candidate.botID)
+				if err != nil {
+					ch <- result{err: err}
+					return
+				}
+				defer closeSrc.Close()
+				if isPSD {
+					buf, err := psdconv.ToPNG(ctx, src)
+					if err != nil {
+						ch <- result{err: err}
+						return
+					}
+					ch <- result{jpeg: buf.Bytes()}
+					return
+				}
+				jpeg, err := thumbGenerator.Generate(ctx, src, *file.Size)
+				ch <- result{jpeg: jpeg, err: err}
+			}()
+			<-done
+			return nil
+		})
+		if generationErr == nil {
+			res := <-ch
+			jpegBytes, generationErr = res.jpeg, res.err
+		}
+		if generationErr == nil {
+			break
+		}
+		if i < len(candidates)-1 && !errors.Is(generationErr, context.Canceled) {
+			logger.Warn("thumb.read_fallback", zap.Error(generationErr))
+			continue
+		}
+		break
 	}
-	ch := make(chan result, 1)
-
-	// The goroutine runs inside the RunWithAuth callback so the gotd client stays
-	// alive for the entire download+ffmpeg+upload. done is closed when the
-	// goroutine finishes, which lets the callback return and disconnect the client.
-	// The result travels through ch (buffered 1) to the HTTP handler below.
-	done := make(chan struct{})
-	tgc.RunWithAuth(ctx, client, token, func(ctx context.Context) error {
-		go func() {
-			defer close(done)
-
-			src, closeSrc, err := e.openForThumbnail(ctx, client, file, botID)
-			if err != nil {
-				ch <- result{err: err}
-				return
-			}
-			defer closeSrc.Close()
-
-			var jpegBytes []byte
-			if isPSD {
-				buf, psdErr := psdconv.ToPNG(ctx, src)
-				if psdErr != nil {
-					ch <- result{err: psdErr}
-					return
-				}
-				jpegBytes = buf.Bytes()
-			} else {
-				var genErr error
-				jpegBytes, genErr = thumbGenerator.Generate(ctx, src, *file.Size)
-				if genErr != nil {
-					ch <- result{err: genErr}
-					return
-				}
-			}
-
-			ch <- result{jpeg: jpegBytes}
-		}()
-
-		// Keep the client alive until the goroutine finishes.
-		<-done
-		return nil
-	})
-
-	res := <-ch
-	if res.err != nil {
-		logger.Error("thumb.generate_failed", zap.Error(res.err))
+	if generationErr != nil {
+		logger.Error("thumb.generate_failed", zap.Error(generationErr))
 		http.Error(w, "thumbnail generation failed", http.StatusInternalServerError)
 		return
 	}
 
-	e.finishThumb(ctx, w, r, file, session, res.jpeg, logger, isPSD)
+	e.finishThumb(ctx, w, r, file, session, jpegBytes, logger, isPSD)
 }
 
 // resolveStreamClient creates a Telegram client for streaming/downloading,
 // following the same bot-resolution pattern as FilesStream.
-func (e *extendedService) resolveStreamClient(ctx context.Context, session *models.Session) (*telegram.Client, string, string, error) {
-	tokens, err := e.api.channelManager.BotTokens(ctx, session.UserId)
-	if err != nil {
-		return nil, "", "", err
+func (e *extendedService) resolveStreamClients(ctx context.Context, session *models.Session, write bool) ([]telegramClientCandidate, error) {
+	op := tgc.BotOpStream
+	if write {
+		op = tgc.BotOpUpload
 	}
-	if e.api.useUserAccount(ctx, false) {
-		tokens = nil
-	}
-	if limit := e.api.cnf.TG.Stream.BotsLimit; limit > 0 && len(tokens) > limit {
-		tokens = tokens[:limit]
-	}
-
-	var (
-		client *telegram.Client
-		token  string
-	)
-	if len(tokens) == 0 {
-		client, err = tgc.AuthClient(ctx, &e.api.cnf.TG, session.Session, e.api.newMiddlewares(ctx, 5)...)
-	} else {
-		token, _, err = e.api.botSelector.Next(ctx, tgc.BotOpStream, session.UserId, tokens)
-		if err == nil {
-			client, err = tgc.BotClient(ctx, e.api.db, e.api.cache, &e.api.cnf.TG, token, e.api.newMiddlewares(ctx, 5)...)
-		}
-	}
-	if err != nil {
-		return nil, "", "", err
-	}
-
-	botID := strconv.FormatInt(session.UserId, 10)
-	if token != "" {
-		if parts := strings.Split(token, ":"); len(parts) > 0 {
-			botID = parts[0]
-		}
-	}
-	return client, token, botID, nil
+	return e.api.telegramClientCandidates(ctx, session.UserId, op, e.api.newMiddlewares(ctx, 5)...)
 }
 
 // buildStreamURL constructs the public ephemeral URL for a file, the same one
@@ -446,7 +408,7 @@ func (e *extendedService) finishThumb(ctx context.Context, w http.ResponseWriter
 	}
 
 	// Upload to the same channel - needs a gotd client for the API call.
-	client, token, _, err := e.resolveStreamClient(ctx, session)
+	candidates, err := e.resolveStreamClients(ctx, session, true)
 	if err != nil {
 		logger.Error("thumb.upload_client_failed", zap.Error(err))
 		http.Error(w, err.Error(), http.StatusInternalServerError)
@@ -456,9 +418,9 @@ func (e *extendedService) finishThumb(ctx context.Context, w http.ResponseWriter
 	thumbName := strings.TrimSuffix(file.Name, filepath.Ext(file.Name)) + "_thumb.jpg"
 	var msgID int
 	thumbChannelId := *file.ChannelId
-	tgc.RunWithAuth(ctx, client, token, func(authCtx context.Context) error {
+	err = runTelegramWithAuthFallback(ctx, candidates, func(authCtx context.Context, candidate telegramClientCandidate) error {
 		chResult, msgIDResult, upErr := e.api.uploadWithChannelFallback(
-			authCtx, client, session.UserId, thumbChannelId, uploadData,
+			authCtx, candidate.client, session.UserId, thumbChannelId, uploadData,
 			int64(len(uploadData)), thumbName, e.api.cnf.TG.Uploads.Threads,
 		)
 		if upErr != nil {
@@ -468,6 +430,11 @@ func (e *extendedService) finishThumb(ctx context.Context, w http.ResponseWriter
 		thumbChannelId = chResult
 		return nil
 	})
+	if err != nil {
+		logger.Error("thumb.upload_failed", zap.Error(err))
+		http.Error(w, "thumbnail upload failed", http.StatusInternalServerError)
+		return
+	}
 
 	if msgID == 0 {
 		logger.Error("thumb.upload_failed")

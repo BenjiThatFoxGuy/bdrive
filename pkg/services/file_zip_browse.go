@@ -3,13 +3,12 @@ package services
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"strconv"
-	"strings"
 
-	"github.com/gotd/td/telegram"
 	"go.uber.org/zap"
 
 	"github.com/tgdrive/teldrive/internal/auth"
@@ -167,78 +166,35 @@ func (e *extendedService) getFileForZip(ctx context.Context, fileId string, user
 
 // downloadFullFile downloads the entire file into memory via the TG client.
 func (e *extendedService) downloadFullFile(ctx context.Context, file *models.File, session *models.Session, logger *zap.Logger) (*bytes.Buffer, error) {
-	tokens, err := e.api.channelManager.BotTokens(ctx, session.UserId)
+	candidates, err := e.api.telegramClientCandidates(ctx, session.UserId, tgc.BotOpStream, e.api.newMiddlewares(ctx, 5)...)
 	if err != nil {
-		return nil, fmt.Errorf("fetch bots: %w", err)
+		return nil, fmt.Errorf("resolve Telegram clients: %w", err)
 	}
-	if e.api.useUserAccount(ctx, false) {
-		tokens = nil
-	}
-	if limit := e.api.cnf.TG.Stream.BotsLimit; limit > 0 && len(tokens) > limit {
-		tokens = tokens[:limit]
-	}
-
-	var (
-		client *telegram.Client
-		token  string
-	)
-	if len(tokens) == 0 {
-		client, err = tgc.AuthClient(ctx, &e.api.cnf.TG, session.Session, e.api.newMiddlewares(ctx, 5)...)
-	} else {
-		token, _, err = e.api.botSelector.Next(ctx, tgc.BotOpStream, session.UserId, tokens)
-		if err == nil {
-			client, err = tgc.BotClient(ctx, e.api.db, e.api.cache, &e.api.cnf.TG, token, e.api.newMiddlewares(ctx, 5)...)
-		}
-	}
-	if err != nil {
-		return nil, fmt.Errorf("client init: %w", err)
-	}
-
-	botID := strconv.FormatInt(session.UserId, 10)
-	if token != "" {
-		if parts := strings.Split(token, ":"); len(parts) > 0 {
-			botID = parts[0]
-		}
-	}
-
-	type dlResult struct {
-		buf *bytes.Buffer
-		err error
-	}
-	ch := make(chan dlResult, 1)
-
-	tgc.RunWithAuth(ctx, client, token, func(ctx context.Context) error {
-		fileParts, err := getParts(ctx, client, e.api.cache, file)
-		if err != nil {
-			ch <- dlResult{nil, err}
-			return nil
-		}
-
-		lr, err := reader.NewReader(ctx, client.API(), e.api.cache, file, fileParts, 0, *file.Size-1, &e.api.cnf.TG, botID)
-		if err != nil {
-			ch <- dlResult{nil, err}
-			return nil
-		}
-
-		// The goroutine must be awaited before returning from the callback,
-		// otherwise RunWithAuth exits and gotd cancels the context, killing
-		// the download with "context cancelled".
-		done := make(chan struct{})
-		go func() {
-			defer close(done)
-			defer lr.Close()
-			var buf bytes.Buffer
-			_, copyErr := io.Copy(&buf, lr)
-			if copyErr != nil {
-				ch <- dlResult{nil, copyErr}
-			} else {
-				ch <- dlResult{&buf, nil}
+	var lastErr error
+	for i, candidate := range candidates {
+		var buf bytes.Buffer
+		err := tgc.RunWithAuth(ctx, candidate.client, candidate.token, func(ctx context.Context) error {
+			fileParts, err := getParts(ctx, candidate.client, e.api.cache, file)
+			if err != nil {
+				return err
 			}
-		}()
-		<-done
-		return nil
-	})
-
-	res := <-ch
-	return res.buf, res.err
+			lr, err := reader.NewReader(ctx, candidate.client.API(), e.api.cache, file, fileParts, 0, *file.Size-1, &e.api.cnf.TG, candidate.botID)
+			if err != nil {
+				return err
+			}
+			defer lr.Close()
+			_, err = io.Copy(&buf, lr)
+			return err
+		})
+		if err == nil {
+			return &buf, nil
+		}
+		lastErr = err
+		if i < len(candidates)-1 && !errors.Is(err, context.Canceled) {
+			logger.Warn("zip.read_fallback", zap.Error(err))
+			continue
+		}
+		break
+	}
+	return nil, lastErr
 }
