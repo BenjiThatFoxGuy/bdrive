@@ -379,6 +379,7 @@ func setupServer(cfg *config.ServerCmdConfig, db *gorm.DB, cache cache.Cacher, l
 		MaxAge:         86400,
 	}))
 	mux.Use(chimiddleware.RealIP)
+	mux.Use(auth.RequestMetadataMiddleware)
 	mux.Use(middleware.InjectLogger(lg))
 	mux.Use(chizap.ChizapWithConfig(logging.Component("HTTP"), &chizap.Config{
 		SkipPathRegexps: []*regexp.Regexp{

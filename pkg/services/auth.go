@@ -132,6 +132,14 @@ func (a *apiService) AuthLogin(ctx context.Context, session *api.SessionCreate) 
 
 func (a *apiService) AuthLogout(ctx context.Context) (*api.AuthLogoutNoContent, error) {
 	authUser := auth.GetJWTUser(ctx)
+	userId, _ := strconv.ParseInt(authUser.Subject, 10, 64)
+	if authUser.ID != "" {
+		if err := a.db.WithContext(ctx).Where("id = ? AND user_id = ?", authUser.ID, userId).Delete(&models.APIKey{}).Error; err != nil {
+			return nil, &apiError{err: err}
+		}
+		return &api.AuthLogoutNoContent{SetCookie: setCookie(authCookieName, "", -1)}, nil
+	}
+
 	client, cerr := tgc.AuthClient(ctx, &a.cnf.TG, authUser.TgSession, a.newMiddlewares(ctx, 5)...)
 	if cerr == nil {
 		tgc.RunWithAuth(ctx, client, "", func(ctx context.Context) error {
@@ -141,8 +149,14 @@ func (a *apiService) AuthLogout(ctx context.Context) (*api.AuthLogoutNoContent, 
 	}
 	// The session is cleared locally either way; a failed client build must not
 	// leave the user stuck with a live session.
-	a.db.Where("hash = ?", authUser.Hash).Delete(&models.Session{})
-	userId, _ := strconv.ParseInt(authUser.Subject, 10, 64)
+	if err := a.db.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Where("user_id = ? AND hash = ?", userId, authUser.Hash).Delete(&models.Session{}).Error; err != nil {
+			return err
+		}
+		return tx.Where("user_id = ? AND session_hash = ?", userId, authUser.Hash).Delete(&models.APIKey{}).Error
+	}); err != nil {
+		return nil, &apiError{err: err}
+	}
 	a.cache.Delete(ctx, cache.KeySessionHash(authUser.Hash), cache.KeyUserSessions(userId),
 		cache.KeySessionUser(userId))
 	return &api.AuthLogoutNoContent{SetCookie: setCookie(authCookieName, "", -1)}, nil
@@ -172,6 +186,13 @@ func (a *apiService) AuthSession(ctx context.Context, params api.AuthSessionPara
 		UserId:   userId,
 		Hash:     claims.Hash,
 		Expires:  newExpires}
+
+	if claims.ID != "" {
+		if claims.ExpiresAt != nil {
+			session.Expires = claims.ExpiresAt.Time
+		}
+		return &api.SessionHeaders{SetCookie: setCookie(authCookieName, params.AccessToken.Value, 0), Response: session}, nil
+	}
 
 	claims.IssuedAt = jwt.NewNumericDate(now)
 

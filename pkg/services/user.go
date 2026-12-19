@@ -22,6 +22,7 @@ import (
 
 	"github.com/gotd/contrib/storage"
 	"go.uber.org/zap"
+	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 )
 
@@ -288,7 +289,14 @@ func (a *apiService) UsersRemoveSession(ctx context.Context, params api.UsersRem
 		})
 	}
 
-	a.db.Where("user_id = ?", userId).Where("hash = ?", session.Hash).Delete(&models.Session{})
+	if err := a.db.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Where("user_id = ? AND hash = ?", userId, session.Hash).Delete(&models.Session{}).Error; err != nil {
+			return err
+		}
+		return tx.Where("user_id = ? AND session_hash = ?", userId, session.Hash).Delete(&models.APIKey{}).Error
+	}); err != nil {
+		return &apiError{err: err}
+	}
 	a.cache.Delete(ctx, cache.KeyUserSessions(userId), cache.KeySessionUser(userId))
 
 	return nil
