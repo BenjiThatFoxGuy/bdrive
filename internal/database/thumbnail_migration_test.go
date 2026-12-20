@@ -63,3 +63,31 @@ func TestThumbnailMigrationGooseUpAndDown(t *testing.T) {
 		t.Fatalf("unexpected Down statements: %s", down)
 	}
 }
+
+func TestFileMetadataMigrationGooseUpAndDown(t *testing.T) {
+	goose.SetBaseFS(embedMigrations)
+	defer goose.SetBaseFS(nil)
+	if err := goose.SetDialect("postgres"); err != nil {
+		t.Fatal(err)
+	}
+	recorder := &migrationRecorder{}
+	db := sql.OpenDB(migrationConnector{recorder})
+	defer db.Close()
+	migration := &goose.Migration{Source: "migrations/20261219180000_add_file_metadata.sql", Version: 20261219180000}
+	if err := migration.Up(db); err != nil {
+		t.Fatalf("file metadata migration Up: %v", err)
+	}
+	up := strings.Join(recorder.statements, "\n")
+	if !strings.Contains(up, "CREATE TABLE IF NOT EXISTS teldrive.file_metadata") || strings.Contains(up, "DROP TABLE") {
+		t.Fatalf("unexpected Up statements: %s", up)
+	}
+
+	recorder.statements = nil
+	if err := migration.Down(db); err != nil {
+		t.Fatalf("file metadata migration Down: %v", err)
+	}
+	down := strings.Join(recorder.statements, "\n")
+	if !strings.Contains(down, "DROP TABLE IF EXISTS teldrive.file_metadata") || strings.Contains(down, "CREATE TABLE") {
+		t.Fatalf("unexpected Down statements: %s", down)
+	}
+}
