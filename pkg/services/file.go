@@ -380,6 +380,22 @@ func (a *apiService) FilesCreate(ctx context.Context, fileIn *api.FileCreate) (*
 	fileDB.Encrypted = utils.Ptr(fileIn.Encrypted.Value)
 	fileDB.UpdatedAt = utils.Ptr(time.Now().UTC())
 
+	// OS metadata files (.DS_Store, ._*, desktop.ini, Thumbs.db, etc.) are
+	// stored inline in file_metadata, never pushed to Telegram. The file row
+	// still lives in teldrive.files for listing and rclone compatibility.
+	if fileIn.Type == api.FileCreateTypeFile &&
+		isOSMetadataFile(fileIn.Name) &&
+		fileIn.Size.Value >= 0 && fileIn.Size.Value <= maxInlineContentSize {
+		result, err := a.createInlineFile(ctx, fileIn, &fileDB, userId)
+		if err != nil {
+			return nil, err
+		}
+		if result != nil {
+			return result, nil
+		}
+		// nil result means fall through to normal path (parts already on Telegram).
+	}
+
 	switch fileIn.Type {
 	case api.FileCreateTypeFolder:
 		fileDB.MimeType = "drive/folder"
@@ -2121,6 +2137,20 @@ func (e *extendedService) FilesStream(w http.ResponseWriter, r *http.Request, fi
 		writeStreamError(w, err)
 		return
 	}
+
+	// Inline files (OS metadata stored in file_metadata) are served directly
+	// from the database, bypassing Telegram and ValidateStream entirely.
+	if inlineContent, metaErr := getInlineContent(ctx, e.api.db, fileId, file.Name); metaErr != nil {
+		writeStreamError(w, metaErr)
+		return
+	} else if inlineContent != nil {
+		e.serveInlineContent(w, r, file, inlineContent)
+		setupTimer.Stop()
+		finish(false)
+		finishFile(false)
+		return
+	}
+
 	if err := file.ValidateStream(); err != nil {
 		writeStreamError(w, err)
 		return
