@@ -2148,7 +2148,7 @@ func (e *extendedService) FilesStream(w http.ResponseWriter, r *http.Request, fi
 		activityID = e.api.activity.Start(activity.Operation{
 			UserID: session.UserId, Kind: "download",
 			Source: string(classifyActivitySource(r.UserAgent(), isFileShareActivity(ctx))),
-			Phase:  "resolving-file", FileID: fileId, UserAgent: r.UserAgent(),
+			Phase:  "queued-for-stream-admission", FileID: fileId, UserAgent: r.UserAgent(),
 		})
 		defer func() {
 			if activityErr != nil {
@@ -2176,6 +2176,11 @@ func (e *extendedService) FilesStream(w http.ResponseWriter, r *http.Request, fi
 		return
 	}
 	defer func() { finishFile(false) }()
+	if e.api.activity != nil && activityID != "" {
+		e.api.activity.Update(activityID, func(op *activity.Operation) {
+			op.Phase = "resolving-file"
+		})
+	}
 
 	file, err := cache.Fetch(ctx, e.api.cache, cache.Key("files", fileId), 0, func() (*models.File, error) {
 		var result models.File
