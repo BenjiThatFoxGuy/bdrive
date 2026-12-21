@@ -204,7 +204,7 @@ func (e *extendedService) serveCachedThumb(w http.ResponseWriter, r *http.Reques
 	var data []byte
 	var dlErr error
 	for i, candidate := range candidates {
-		dlErr = tgc.RunWithAuth(ctx, candidate.client, candidate.token, func(ctx context.Context) error {
+		dlErr = runWithCandidate(ctx, candidate, func(ctx context.Context) error {
 			enc := thumb.Encrypted
 			chId := thumb.ChannelId
 			syntheticFile := &models.File{ID: thumb.ID, ChannelId: &chId, Encrypted: &enc}
@@ -297,7 +297,7 @@ func (e *extendedService) generateThumb(w http.ResponseWriter, r *http.Request, 
 		}
 		ch := make(chan result, 1)
 		done := make(chan struct{})
-		generationErr = tgc.RunWithAuth(ctx, candidate.client, candidate.token, func(ctx context.Context) error {
+		generationErr = runWithCandidate(ctx, candidate, func(ctx context.Context) error {
 			go func() {
 				defer close(done)
 				src, closeSrc, err := e.openForThumbnail(ctx, candidate.client, file, candidate.botID)

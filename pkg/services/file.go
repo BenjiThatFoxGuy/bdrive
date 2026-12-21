@@ -1430,7 +1430,7 @@ func (a *apiService) streamZip(ctx context.Context, userId int64, tgSession stri
 		defer releaseSlot()
 		logger := logging.Component("FILE").With(zap.Int64("user_id", userId))
 		runCandidate := func(candidate telegramClientCandidate, zw *zip.Writer) error {
-			return tgc.RunWithAuth(ctx, candidate.client, candidate.token, func(ctx context.Context) error {
+			return runWithCandidate(ctx, candidate, func(ctx context.Context) error {
 				usedNames := make(map[string]int)
 				var folderName string
 				var folderID string
@@ -2301,7 +2301,7 @@ func (e *extendedService) FilesStream(w http.ResponseWriter, r *http.Request, fi
 	for i, candidate := range candidates {
 		committed, err = writeStream(ctx, w, status, contentLength,
 			func(ctx context.Context, f func(context.Context) error) error {
-				return tgc.RunWithAuth(ctx, candidate.client, candidate.token, f)
+				return runWithCandidate(ctx, candidate, f)
 			},
 			func(ctx context.Context) (io.ReadCloser, error) {
 				// Already cached locally: serve the range without touching Telegram.
@@ -2391,7 +2391,7 @@ func (e *extendedService) servePSDAsPNG(w http.ResponseWriter, r *http.Request, 
 	}
 	var png *bytes.Buffer
 	for i, candidate := range candidates {
-		err = tgc.RunWithAuth(ctx, candidate.client, candidate.token, func(ctx context.Context) error {
+		err = runWithCandidate(ctx, candidate, func(ctx context.Context) error {
 			fileParts, err := getParts(ctx, candidate.client, e.api.cache, file)
 			if err != nil {
 				return err

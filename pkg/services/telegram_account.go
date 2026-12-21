@@ -202,6 +202,16 @@ func (a *apiService) telegramClientCandidates(ctx context.Context, userID int64,
 	return candidates, nil
 }
 
+// runWithCandidate runs the function on a candidate. For pooled clients (already
+// connected and authenticated) it calls the function directly. For ephemeral clients
+// it wraps in RunWithAuth to handle the connect/auth/teardown lifecycle.
+func runWithCandidate(ctx context.Context, candidate telegramClientCandidate, f func(context.Context) error) error {
+	if candidate.pooled {
+		return f(ctx)
+	}
+	return tgc.RunWithAuth(ctx, candidate.client, candidate.token, f)
+}
+
 // runTelegramWithAuthFallback runs the operation on the first candidate that works.
 // Pooled clients are already connected and authenticated, so the operation is called
 // directly. Ephemeral clients still go through RunWithAuth. Falls back to the next
@@ -210,16 +220,12 @@ func runTelegramWithAuthFallback(ctx context.Context, candidates []telegramClien
 	var err error
 	for _, candidate := range candidates {
 		if candidate.pooled {
-			// Pooled client is already running and authenticated.
 			err = operation(ctx, candidate)
 			if err == nil {
 				return nil
 			}
-			// For pooled clients, all errors are from the operation itself,
-			// so don't try the next candidate (write may have started).
 			return err
 		}
-		// Ephemeral client: needs RunWithAuth lifecycle.
 		callbackStarted := false
 		err = tgc.RunWithAuth(ctx, candidate.client, candidate.token, func(ctx context.Context) error {
 			callbackStarted = true

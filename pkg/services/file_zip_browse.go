@@ -173,7 +173,7 @@ func (e *extendedService) downloadFullFile(ctx context.Context, file *models.Fil
 	var lastErr error
 	for i, candidate := range candidates {
 		var buf bytes.Buffer
-		err := tgc.RunWithAuth(ctx, candidate.client, candidate.token, func(ctx context.Context) error {
+		err := runWithCandidate(ctx, candidate, func(ctx context.Context) error {
 			fileParts, err := getParts(ctx, candidate.client, e.api.cache, file)
 			if err != nil {
 				return err
