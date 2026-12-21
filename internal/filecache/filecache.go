@@ -30,8 +30,13 @@ import (
 // tier. It is not a failure: the caller simply streams without caching.
 var ErrSkipped = errors.New("filecache: file too large to cache")
 
-// ErrFull is returned by StorePinned when every enabled tier is full of
-// non-evictable upload data. Unlike Store, pinned writes must never be dropped.
+// ErrFull is kept as a named sentinel for callers that still reference it, but
+// StorePinned no longer returns it. The cache capacity is a soft housekeeping
+// target: uploads are never blocked by budget pressure, the cache simply
+// overflows and read-cache entries stop being admitted until pinned data is
+// cleaned up after upload commit.
+//
+// Deprecated: StorePinned always succeeds (barring I/O errors).
 var ErrFull = errors.New("filecache: pinned capacity exhausted")
 
 const pinnedPrefix = "\x00upload-stage:"
@@ -105,6 +110,21 @@ func New(cfg Config, lg *zap.Logger) (*Cache, error) {
 // Enabled reports whether any tier can accept files.
 func (c *Cache) Enabled() bool { return c.mem != nil || c.disk != nil }
 
+// isOverBudget reports whether the total cache usage exceeds the configured
+// budget. When true, Store skips read-cache writes so only pinned upload data
+// is admitted until cleanup frees space.
+func (c *Cache) isOverBudget() bool {
+	s := c.Stats()
+	var budget int64
+	if c.mem != nil {
+		budget += c.cfg.MemoryMaxBytes
+	}
+	if c.disk != nil {
+		budget += c.cfg.DiskMaxBytes
+	}
+	return s.Memory.Bytes+s.Disk.Bytes > budget
+}
+
 // Start runs the TTL janitor until ctx is cancelled. Both tiers are swept once
 // a minute; entries are also checked lazily on access.
 func (c *Cache) Start(ctx context.Context) {
@@ -158,9 +178,16 @@ func (c *Cache) Exists(fileID string) bool {
 // after exactly size bytes have been written. A short write discards the
 // partial entry rather than publishing a truncated file.
 //
-// Store returns ErrSkipped when no enabled tier can hold a file of that size.
+// Store returns ErrSkipped when no enabled tier can hold a file of that size,
+// or when the cache is in overflow due to pinned upload data (read-cache
+// writes are paused until upload staging frees space).
 func (c *Cache) Store(fileID string, size int64) (io.WriteCloser, error) {
 	if c == nil || !c.Enabled() || fileID == "" || size <= 0 {
+		return nil, ErrSkipped
+	}
+	// When the cache is over budget (pinned overflow), skip read-cache writes
+	// so we don't pile more data onto an already-full disk.
+	if c.isOverBudget() {
 		return nil, ErrSkipped
 	}
 	switch {
@@ -178,6 +205,10 @@ func (c *Cache) Store(fileID string, size int64) (io.WriteCloser, error) {
 // process restart. Close publishes only a complete payload of the declared
 // size. The caller must delete the entry after the upload session is committed
 // or retired.
+//
+// StorePinned never fails due to budget pressure: the cache overflows past its
+// configured capacity rather than blocking an upload. Only real I/O errors or
+// a nil/disabled cache can cause failure.
 func (c *Cache) StorePinned(fileID string, size int64) (io.WriteCloser, error) {
 	if c == nil || fileID == "" || size <= 0 {
 		return nil, ErrSkipped
@@ -186,8 +217,14 @@ func (c *Cache) StorePinned(fileID string, size int64) (io.WriteCloser, error) {
 	// Upload payloads must survive process restarts, so disk is mandatory.
 	// Mirror small parts into RAM as well for fast reads, without making RAM
 	// the only copy when a process exits.
-	if c.disk == nil || size > c.cfg.DiskMaxBytes || (c.cfg.DiskMaxFileByte > 0 && size > c.cfg.DiskMaxFileByte) {
-		return nil, ErrFull
+	if c.disk == nil {
+		return nil, ErrSkipped
+	}
+	// Per-file size limit still applies: a single file bigger than
+	// DiskMaxFileByte cannot be staged (this is a physical constraint,
+	// not a budget issue).
+	if c.cfg.DiskMaxFileByte > 0 && size > c.cfg.DiskMaxFileByte {
+		return nil, ErrSkipped
 	}
 	diskWriter, err := c.disk.storePinned(id, size)
 	if err != nil {
@@ -600,13 +637,9 @@ func (t *diskTier) store(id string, size int64) (io.WriteCloser, error) {
 func (t *diskTier) storePinned(id string, size int64) (io.WriteCloser, error) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if t.maxFileByte > 0 && size > t.maxFileByte {
-		return nil, ErrFull
-	}
+	// Best-effort eviction: free as much non-pinned space as possible, but
+	// never refuse the write. The cache is allowed to overflow past maxBytes.
 	t.evictForPinnedLocked(size)
-	if t.bytes+t.reserved+size > t.maxBytes {
-		return nil, ErrFull
-	}
 	t.reserved += size
 	w, err := t.storeWriter(id, size, true)
 	if err != nil {
