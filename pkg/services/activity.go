@@ -6,13 +6,18 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/tgdrive/teldrive/internal/activity"
 	"github.com/tgdrive/teldrive/internal/api"
 	"github.com/tgdrive/teldrive/internal/auth"
+	"github.com/tgdrive/teldrive/internal/cache"
 	"github.com/tgdrive/teldrive/internal/filecache"
+	"github.com/tgdrive/teldrive/internal/tgstorage"
+	"github.com/tgdrive/teldrive/pkg/models"
 )
 
 const activityPollInterval = time.Second
@@ -184,4 +189,74 @@ func classifyActivitySource(userAgent string, fileShare bool) api.ActivitySource
 	default:
 		return api.ActivitySourceAPI
 	}
+}
+
+type activityProgressReader struct {
+	reader  io.Reader
+	tracker *activity.Tracker
+	id      string
+}
+
+func withActivityProgress(reader io.Reader, tracker *activity.Tracker, id string) io.Reader {
+	if reader == nil || tracker == nil || id == "" {
+		return reader
+	}
+	return &activityProgressReader{reader: reader, tracker: tracker, id: id}
+}
+
+func (r *activityProgressReader) Read(p []byte) (int, error) {
+	n, err := r.reader.Read(p)
+	if n > 0 {
+		r.tracker.Update(r.id, func(op *activity.Operation) {
+			op.BytesDone += int64(n)
+		})
+	}
+	return n, err
+}
+
+type activityResponseWriter struct {
+	http.ResponseWriter
+	tracker *activity.Tracker
+	id      string
+}
+
+func (w *activityResponseWriter) Write(p []byte) (int, error) {
+	n, err := w.ResponseWriter.Write(p)
+	if n > 0 {
+		w.tracker.Update(w.id, func(op *activity.Operation) {
+			op.BytesDone += int64(n)
+		})
+	}
+	return n, err
+}
+
+func (w *activityResponseWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
+type fileShareActivityContextKey struct{}
+
+func withFileShareActivity(ctx context.Context) context.Context {
+	return context.WithValue(ctx, fileShareActivityContextKey{}, true)
+}
+
+func isFileShareActivity(ctx context.Context) bool {
+	shared, _ := ctx.Value(fileShareActivityContextKey{}).(bool)
+	return shared
+}
+
+func (a *apiService) telegramActivity(ctx context.Context, userID int64, channelID *int64, botID, direction string) *activity.Telegram {
+	info := &activity.Telegram{Direction: direction, BotID: botID}
+	if a == nil || a.db == nil {
+		return info
+	}
+	if parsed, err := strconv.ParseInt(botID, 10, 64); err == nil && parsed != 0 {
+		info.BotUsername = knownBotUsername(ctx, tgstorage.NewPeerStorage(a.db, cache.KeyPeer(userID)), parsed)
+	}
+	if channelID != nil && *channelID != 0 {
+		info.ChannelID = *channelID
+		var channel models.Channel
+		if err := a.db.WithContext(ctx).Where("channel_id = ? AND user_id = ?", *channelID, userID).First(&channel).Error; err == nil {
+			info.ChannelName = channel.ChannelName
+		}
+	}
+	return info
 }

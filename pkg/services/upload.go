@@ -13,6 +13,7 @@ import (
 	"sort"
 	"time"
 
+	"github.com/tgdrive/teldrive/internal/activity"
 	"github.com/tgdrive/teldrive/internal/api"
 	"github.com/tgdrive/teldrive/internal/auth"
 	"github.com/tgdrive/teldrive/internal/crypt"
@@ -203,14 +204,17 @@ func (a *apiService) prepareEncryption(params *api.UploadsUploadParams, fileStre
 	return fileStream, fileSize, salt, nil
 }
 
-func (a *apiService) uploadToTelegram(ctx context.Context, client *tg.Client, channelId int64, params *api.UploadsUploadParams, fileStream io.Reader, fileSize int64, logger *zap.Logger) (*tg.Message, error) {
+func (a *apiService) uploadToTelegram(ctx context.Context, client *tg.Client, channelId int64, params *api.UploadsUploadParams, fileStream io.Reader, fileSize int64, logger *zap.Logger, activityID string) (*tg.Message, error) {
 	channel, err := tgc.GetChannelById(ctx, client, channelId)
 	if err != nil {
 		return nil, err
 	}
+	if a.activity != nil && activityID != "" {
+		a.activity.Update(activityID, func(op *activity.Operation) { op.Phase = "telegram-upload" })
+	}
 
 	u := uploader.NewUploader(client).WithThreads(a.cnf.TG.Uploads.Threads).WithPartSize(512 * 1024)
-	upload, err := u.Upload(ctx, uploader.NewUpload(params.PartName, fileStream, fileSize))
+	upload, err := u.Upload(ctx, uploader.NewUpload(params.PartName, withActivityProgress(fileStream, a.activity, activityID), fileSize))
 	if err != nil {
 		return nil, err
 	}
@@ -218,6 +222,9 @@ func (a *apiService) uploadToTelegram(ctx context.Context, client *tg.Client, ch
 	document := message.UploadedDocument(upload).Filename(params.PartName).ForceFile(true)
 	sender := message.NewSender(client)
 	target := sender.To(&tg.InputPeerChannel{ChannelID: channel.ChannelID, AccessHash: channel.AccessHash})
+	if a.activity != nil && activityID != "" {
+		a.activity.Update(activityID, func(op *activity.Operation) { op.Phase = "telegram-send" })
+	}
 
 	res, err := target.Media(ctx, document)
 	if err != nil {
@@ -243,12 +250,27 @@ func (a *apiService) uploadToTelegram(ctx context.Context, client *tg.Client, ch
 	return message, nil
 }
 
-func (a *apiService) UploadsUpload(ctx context.Context, req *api.UploadsUploadReqWithContentType, params api.UploadsUploadParams) (*api.UploadPart, error) {
+func (a *apiService) UploadsUpload(ctx context.Context, req *api.UploadsUploadReqWithContentType, params api.UploadsUploadParams) (result *api.UploadPart, retErr error) {
 	if params.Encrypted.Value && a.cnf.TG.Uploads.EncryptionKey == "" {
 		return nil, &apiError{err: errors.New("encryption is not enabled"), code: 400}
 	}
 
 	userId := auth.GetUser(ctx)
+	activityID := ""
+	if a.activity != nil && userId != 0 {
+		activityID = a.activity.Start(activity.Operation{
+			UserID: userId, Kind: "upload-part", Source: string(classifyActivitySource(auth.RequestUserAgent(ctx), false)),
+			Phase: "receiving-part", UploadID: params.ID, FileName: params.FileName,
+			PartNo: params.PartNo, BytesTotal: params.ContentLength, UserAgent: auth.RequestUserAgent(ctx),
+		})
+		defer func() {
+			if retErr != nil {
+				a.activity.Fail(activityID, retErr)
+			} else {
+				a.activity.Finish(activityID)
+			}
+		}()
+	}
 	// Create upload component logger with common fields
 	logger := logging.Component("UPLOAD").With(
 		zap.String("file_name", params.FileName),
@@ -265,6 +287,11 @@ func (a *apiService) UploadsUpload(ctx context.Context, req *api.UploadsUploadRe
 		Where("upload_id = ? AND user_id = ?", params.ID, userId).
 		Find(&liveParts).Error; err != nil {
 		return nil, &apiError{err: err}
+	}
+	if a.activity != nil && activityID != "" {
+		a.activity.Update(activityID, func(op *activity.Operation) {
+			op.ObservedParts = len(liveParts) + 1
+		})
 	}
 	staleSession := false
 	expectedSize := params.ContentLength
@@ -344,8 +371,16 @@ func (a *apiService) UploadsUpload(ctx context.Context, req *api.UploadsUploadRe
 		if err != nil {
 			return nil, &apiError{err: fmt.Errorf("stage upload part: %w", err), code: 507}
 		}
+		if a.activity != nil && activityID != "" {
+			a.activity.Update(activityID, func(op *activity.Operation) {
+				op.Phase = "staging-upload-part"
+				op.CacheName = "upload-staging"
+				op.CacheAction = "write"
+				op.CacheTier = "disk"
+			})
+		}
 		blockHasher := hash.NewBlockHasher()
-		written, copyErr := io.Copy(io.MultiWriter(writer, blockHasher), req.Content.Data)
+		written, copyErr := io.Copy(io.MultiWriter(writer, blockHasher), withActivityProgress(req.Content.Data, a.activity, activityID))
 		closeErr := writer.Close()
 		if copyErr != nil || closeErr != nil || written != params.ContentLength {
 			a.uploadStagingCache.DeletePinned(stageKey)
@@ -406,10 +441,10 @@ func (a *apiService) UploadsUpload(ctx context.Context, req *api.UploadsUploadRe
 		// fallback helper only retries before this callback, so no body bytes
 		// have been consumed when a bot is selected after user auth failure.
 		var blockHasher *hash.BlockHasher
-		var reader io.Reader = req.Content.Data
+		var reader io.Reader = withActivityProgress(req.Content.Data, a.activity, activityID)
 		if params.Hashing.Value {
 			blockHasher = hash.NewBlockHasher()
-			reader = io.TeeReader(req.Content.Data, blockHasher)
+			reader = io.TeeReader(reader, blockHasher)
 		}
 
 		fileStream, fileSize, salt, err := a.prepareEncryption(&params, reader, params.ContentLength, logger)
@@ -417,7 +452,24 @@ func (a *apiService) UploadsUpload(ctx context.Context, req *api.UploadsUploadRe
 			return err
 		}
 		client := uploadPool.Default(ctx)
-		message, err := a.uploadToTelegram(ctx, client, channelId, &params, fileStream, fileSize, logger)
+		if a.activity != nil && activityID != "" {
+			a.activity.Update(activityID, func(op *activity.Operation) {
+				op.Phase = "telegram-upload"
+				op.BytesDone = 0
+				op.BytesTotal = fileSize
+				op.Telegram = a.telegramActivity(ctx, userId, &channelId, candidate.botID, "upload")
+				if isUploadStageMaterialization(ctx) {
+					op.CacheName = "upload-staging"
+					op.CacheAction = "hit"
+					op.CacheTier = "disk"
+				} else {
+					op.CacheName = "upload-staging"
+					op.CacheAction = "bypass"
+					op.CacheTier = ""
+				}
+			})
+		}
+		message, err := a.uploadToTelegram(ctx, client, channelId, &params, fileStream, fileSize, logger, activityID)
 		if err != nil {
 			return err
 		}
