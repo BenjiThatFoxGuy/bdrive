@@ -603,15 +603,6 @@ func (a *apiService) FilesCreate(ctx context.Context, fileIn *api.FileCreate) (*
 			fileDB.ReferencedFileId = utils.Ptr(duplicate.ID)
 			fileDB.Parts = duplicate.Parts
 			fileDB.ChannelId = duplicate.ChannelId
-		} else if canDeferUploadFinalization(fileIn.AsyncFinalize.Value, fileDB.IsEncrypted(),
-			fileIn.Size.Value, len(fileIn.Parts) > 0,
-			a.uploadStagingCache.DiskDurable(), uploads, stages) {
-			// Async path: create the file row now with Parts=NULL, then let the
-			// background finalization worker materialise staged parts to Telegram.
-			fileDB.UploadState = utils.Ptr("accepted")
-			fileDB.Parts = nil
-			// Fall through to the transaction below to insert the file row.
-			// The finalization row is created after the file row is committed.
 		} else {
 			var err error
 			uploads, err = a.materializeStagedUploads(ctx, userId, uploadId, fileIn.Name, uploads)
@@ -687,9 +678,8 @@ func (a *apiService) FilesCreate(ctx context.Context, fileIn *api.FileCreate) (*
 		// Snapshot the session before dropping its rows, so a replay of the
 		// same session can be answered without a second Telegram upload.
 		// This runs inside the file-creation transaction, so a failed create
-		// Snapshot and clean up the upload session. Skip cleanup when
-		// finalization is deferred: the worker needs the upload and staging rows.
-		if uploadId != "" && fileDB.UploadState == nil {
+		// never records a commit.
+		if uploadId != "" {
 			if err := recordUploadCommit(tx, userId, uploadId, fileDB.ID, fileIn.Size.Value, uploads); err != nil {
 				return err
 			}
@@ -707,31 +697,8 @@ func (a *apiService) FilesCreate(ctx context.Context, fileIn *api.FileCreate) (*
 	if err != nil {
 		return nil, &apiError{err: err}
 	}
-	// Only clean up staging cache for synchronous materialisation.
-	// Async-deferred uploads keep their staged data for the worker.
-	if fileDB.UploadState == nil {
-		for _, stage := range stages {
-			a.uploadStagingCache.DeletePinned(stage.StageKey)
-		}
-	}
-
-	// Create the finalization row for async-deferred uploads.
-	if fileDB.UploadState != nil && *fileDB.UploadState == "accepted" && uploadId != "" {
-		now := time.Now().UTC()
-		fin := models.UploadFinalization{
-			UserId:        userId,
-			UploadId:      uploadId,
-			FileId:        fileDB.ID,
-			Status:        "pending",
-			Attempts:      0,
-			NextAttemptAt: now,
-			LastError:     "",
-			CreatedAt:     now,
-			UpdatedAt:     now,
-		}
-		if err := a.db.WithContext(ctx).Create(&fin).Error; err != nil {
-			return nil, &apiError{err: err}
-		}
+	for _, stage := range stages {
+		a.uploadStagingCache.DeletePinned(stage.StageKey)
 	}
 
 	if fileDB.Type == string(api.FileTypeFile) {
