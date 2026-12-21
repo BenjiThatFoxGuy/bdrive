@@ -43,8 +43,14 @@ type stuckSession struct {
 	NextAttemptAt *time.Time `json:"nextAttemptAt,omitempty"`
 }
 
+type stagingSummary struct {
+	TotalBytes    int64 `json:"totalBytes"`
+	TotalSessions int   `json:"totalSessions"`
+}
+
 type stuckResponse struct {
 	Sessions []stuckSession `json:"sessions"`
+	Staging  stagingSummary `json:"staging"`
 }
 
 func (a *apiService) handleStuckUploads(w http.ResponseWriter, r *http.Request) {
@@ -132,7 +138,16 @@ func (a *apiService) handleStuckUploads(w http.ResponseWriter, r *http.Request) 
 		})
 	}
 
-	writeJSON(w, http.StatusOK, stuckResponse{Sessions: sessions})
+	writeJSON(w, http.StatusOK, stuckResponse{Sessions: sessions, Staging: stagingSummary{
+		TotalSessions: len(sessions),
+		TotalBytes: func() int64 {
+			var total int64
+			for _, session := range sessions {
+				total += session.TotalSize
+			}
+			return total
+		}(),
+	}})
 }
 
 // --- GET /api/uploads/{uploadId}/download ---
