@@ -59,6 +59,9 @@ type apiService struct {
 	uploadStagingCache *filecache.Cache
 	// accountMode caches the parsed Telegram account routing preference.
 	accountMode accountModeCache
+	// clientPool keeps long-lived, authenticated Telegram clients so operations
+	// do not pay the connect/auth cost on every request.
+	clientPool *tgc.ClientPool
 }
 
 func (a *apiService) newMiddlewares(ctx context.Context, retries int) []telegram.Middleware {
@@ -246,6 +249,7 @@ func NewApiService(db *gorm.DB,
 		fileCache:          fileCache,
 		activity:           activity.New(),
 		uploadStagingCache: uploadStagingCache,
+		clientPool:         tgc.NewClientPool(db, cache, &cnf.TG),
 	}
 }
 
