@@ -309,6 +309,7 @@ func (a *apiService) handleRetryUpload(w http.ResponseWriter, r *http.Request) {
 			First(&existingFile).Error
 
 		fileId := ""
+		now := time.Now().UTC()
 		if fileErr == gorm.ErrRecordNotFound {
 			// Create placeholder file.
 			accepted := "accepted"
@@ -320,6 +321,8 @@ func (a *apiService) handleRetryUpload(w http.ResponseWriter, r *http.Request) {
 				UserId:      userId,
 				Status:      "active",
 				UploadState: &accepted,
+				CreatedAt:   &now,
+				UpdatedAt:   &now,
 			}
 			if err := a.db.WithContext(ctx).Create(&placeholder).Error; err != nil {
 				http.Error(w, err.Error(), http.StatusInternalServerError)
@@ -333,7 +336,6 @@ func (a *apiService) handleRetryUpload(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		now := time.Now().UTC()
 		fin = models.UploadFinalization{
 			UserId:        userId,
 			UploadId:      uploadId,
