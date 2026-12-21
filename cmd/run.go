@@ -225,7 +225,9 @@ func runApplication(ctx context.Context, conf *config.ServerCmdConfig) {
 	// Start cron jobs in background if enabled
 	if conf.CronJobs.Enable {
 		go func() {
-			if err := cron.StartCronJobs(bgCtx, db, conf); err != nil {
+			finSvc := services.NewFinalizationService(db, cacher, conf, uploadStagingCache,
+				tgc.NewChannelManager(db, cacher, &conf.TG), botSelector)
+			if err := cron.StartCronJobs(bgCtx, db, conf, finSvc); err != nil {
 				lg.Error("cron.init.failed", zap.Error(err))
 				initErrCh <- fmt.Errorf("cron scheduler failed: %w", err)
 				return
@@ -402,6 +404,7 @@ func setupServer(cfg *config.ServerCmdConfig, db *gorm.DB, cache cache.Cacher, l
 	mux.Post("/api/bots/cleanup", func(w http.ResponseWriter, r *http.Request) {
 		apiSrv.BotTokenCleanupHandler(w, r)
 	})
+	mux.Mount("/api/uploads", apiNoStore(apiSrv.UploadRecoveryRouter()))
 	mux.Mount("/api/resolve", apiNoStore(apiSrv.ResolveRouter()))
 	mux.Mount("/api/", http.StripPrefix("/api", apiNoStore(extendedSrv)))
 

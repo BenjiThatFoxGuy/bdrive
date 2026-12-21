@@ -210,10 +210,13 @@ type TGStream struct {
 }
 
 type TGUpload struct {
-	EncryptionKey string        `default:"" description:"Encryption key for uploads"`
-	Threads       int           `default:"8" description:"Number of upload threads"`
-	MaxRetries    int           `default:"10" description:"Maximum upload retry attempts"`
-	Retention     time.Duration `default:"7d" description:"Upload retention period"`
+	EncryptionKey           string        `default:"" description:"Encryption key for uploads"`
+	Threads                 int           `default:"8" description:"Number of upload threads"`
+	MaxRetries              int           `default:"10" description:"Maximum upload retry attempts"`
+	Retention               time.Duration `default:"7d" description:"Upload retention period"`
+	FinalizationInterval    time.Duration `default:"30s" description:"Background finalization worker poll interval"`
+	FinalizationMaxAttempts int           `default:"20" description:"Max materialization retry attempts before permanent failure"`
+	FinalizationBackoffCap  time.Duration `default:"6h" description:"Max delay between finalization retries"`
 }
 type TGConfig struct {
 	RateLimit         bool          `default:"true" description:"Enable rate limiting for API calls"`

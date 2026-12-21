@@ -37,12 +37,18 @@ type uploadResult struct {
 }
 
 type CronService struct {
-	db     *gorm.DB
-	cnf    *config.ServerCmdConfig
-	logger *zap.Logger
+	db                  *gorm.DB
+	cnf                 *config.ServerCmdConfig
+	logger              *zap.Logger
+	finalizationService FinalizationProcessor
 }
 
-func StartCronJobs(ctx context.Context, db *gorm.DB, cnf *config.ServerCmdConfig) error {
+// FinalizationProcessor is the interface the cron package needs from services.
+type FinalizationProcessor interface {
+	ProcessOne(ctx context.Context) (bool, error)
+}
+
+func StartCronJobs(ctx context.Context, db *gorm.DB, cnf *config.ServerCmdConfig, finSvc FinalizationProcessor) error {
 
 	err := db.AutoMigrate(&gormlock.CronJobLock{})
 	if err != nil {
@@ -63,7 +69,7 @@ func StartCronJobs(ctx context.Context, db *gorm.DB, cnf *config.ServerCmdConfig
 		return err
 	}
 
-	cron := CronService{db: db, cnf: cnf, logger: logging.Component("CRON")}
+	cron := CronService{db: db, cnf: cnf, logger: logging.Component("CRON"), finalizationService: finSvc}
 	_, err = scheduler.NewJob(gocron.DurationJob(cnf.CronJobs.CleanFilesInterval),
 		gocron.NewTask(cron.cleanFiles, ctx))
 	if err != nil {
@@ -81,6 +87,16 @@ func StartCronJobs(ctx context.Context, db *gorm.DB, cnf *config.ServerCmdConfig
 	}
 	_, err = scheduler.NewJob(gocron.DurationJob(time.Hour*12),
 		gocron.NewTask(cron.cleanOldEvents))
+	if err != nil {
+		return err
+	}
+
+	finInterval := cnf.TG.Uploads.FinalizationInterval
+	if finInterval <= 0 {
+		finInterval = 30 * time.Second
+	}
+	_, err = scheduler.NewJob(gocron.DurationJob(finInterval),
+		gocron.NewTask(cron.runFinalization, ctx))
 	if err != nil {
 		return err
 	}
