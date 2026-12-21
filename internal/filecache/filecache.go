@@ -176,8 +176,16 @@ func (c *Cache) Open(fileID string) (*Entry, bool) {
 
 // Exists reports whether fileID is cached in any tier.
 func (c *Cache) Exists(fileID string) bool {
-	_, ok := c.Open(fileID)
+	entry, ok := c.Open(fileID)
+	if ok {
+		_ = entry.Close()
+	}
 	return ok
+}
+
+// Has is an alias for Exists.
+func (c *Cache) Has(fileID string) bool {
+	return c.Exists(fileID)
 }
 
 // Store begins caching fileID. The returned writer receives the file's

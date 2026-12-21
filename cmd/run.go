@@ -404,6 +404,9 @@ func setupServer(cfg *config.ServerCmdConfig, db *gorm.DB, cache cache.Cacher, l
 	mux.Post("/api/bots/cleanup", func(w http.ResponseWriter, r *http.Request) {
 		apiSrv.BotTokenCleanupHandler(w, r)
 	})
+	mux.Post("/api/cache/preload", func(w http.ResponseWriter, r *http.Request) {
+		apiSrv.HandlePreloadToCache(w, r)
+	})
 	mux.Mount("/api/uploads/recovery", apiNoStore(apiSrv.UploadRecoveryRouter()))
 	mux.Mount("/api/resolve", apiNoStore(apiSrv.ResolveRouter()))
 	mux.Mount("/api/", http.StripPrefix("/api", apiNoStore(extendedSrv)))
