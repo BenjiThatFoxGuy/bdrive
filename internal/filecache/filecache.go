@@ -113,6 +113,10 @@ func New(cfg Config, lg *zap.Logger) (*Cache, error) {
 // Enabled reports whether any tier can accept files.
 func (c *Cache) Enabled() bool { return c.mem != nil || c.disk != nil }
 
+// DiskDurable reports whether the cache has disk backing, meaning staged
+// upload data survives a process restart.
+func (c *Cache) DiskDurable() bool { return c != nil && c.disk != nil }
+
 // isOverBudget reports whether the total cache usage exceeds the configured
 // budget. When true, Store skips read-cache writes so only pinned upload data
 // is admitted until cleanup frees space.
