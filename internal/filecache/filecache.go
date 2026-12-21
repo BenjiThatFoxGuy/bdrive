@@ -340,6 +340,22 @@ func (c *Cache) Flush() {
 	}
 }
 
+// FlushMemory empties only the in-memory tier.
+func (c *Cache) FlushMemory() {
+	if c == nil || c.mem == nil {
+		return
+	}
+	c.mem.flush()
+}
+
+// FlushDisk empties only the on-disk tier.
+func (c *Cache) FlushDisk() {
+	if c == nil || c.disk == nil {
+		return
+	}
+	c.disk.flush()
+}
+
 // Stats reports per-tier usage.
 func (c *Cache) Stats() Stats {
 	var s Stats

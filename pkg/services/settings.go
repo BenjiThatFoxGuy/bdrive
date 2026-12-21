@@ -27,6 +27,10 @@ func (a *apiService) SettingsRouter() chi.Router {
 	r.Put("/thumbnail", a.handlePutThumbnailSettings)
 	r.Get("/telegram", a.handleGetTelegramAccountSettings)
 	r.Put("/telegram", a.handlePutTelegramAccountSettings)
+	r.Post("/cache/read-memory/clear", a.handleClearReadMemoryCache)
+	r.Post("/cache/read-disk/clear", a.handleClearReadDiskCache)
+	r.Post("/cache/staging-memory/clear", a.handleClearStagingMemoryCache)
+	r.Post("/cache/staging-disk/clear", a.handleClearStagingDiskCache)
 
 	return r
 }
@@ -126,4 +130,60 @@ func (a *apiService) handlePutTelegramAccountSettings(w http.ResponseWriter, r *
 	a.InvalidateAccountMode()
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(req)
+}
+
+type cacheClearResponse struct {
+	Cleared string `json:"cleared"`
+}
+
+func (a *apiService) handleClearReadMemoryCache(w http.ResponseWriter, r *http.Request) {
+	ctx, err := auth.FromRequest(r.Context(), a.db, a.cache, a.cnf.JWT.Secret, r)
+	if err != nil || auth.GetUser(ctx) == 0 {
+		http.Error(w, `{"error":"unauthorized"}`, http.StatusUnauthorized)
+		return
+	}
+	if a.fileCache != nil {
+		a.fileCache.FlushMemory()
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(cacheClearResponse{Cleared: "read-memory"})
+}
+
+func (a *apiService) handleClearReadDiskCache(w http.ResponseWriter, r *http.Request) {
+	ctx, err := auth.FromRequest(r.Context(), a.db, a.cache, a.cnf.JWT.Secret, r)
+	if err != nil || auth.GetUser(ctx) == 0 {
+		http.Error(w, `{"error":"unauthorized"}`, http.StatusUnauthorized)
+		return
+	}
+	if a.fileCache != nil {
+		a.fileCache.FlushDisk()
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(cacheClearResponse{Cleared: "read-disk"})
+}
+
+func (a *apiService) handleClearStagingMemoryCache(w http.ResponseWriter, r *http.Request) {
+	ctx, err := auth.FromRequest(r.Context(), a.db, a.cache, a.cnf.JWT.Secret, r)
+	if err != nil || auth.GetUser(ctx) == 0 {
+		http.Error(w, `{"error":"unauthorized"}`, http.StatusUnauthorized)
+		return
+	}
+	if a.uploadStagingCache != nil {
+		a.uploadStagingCache.FlushMemory()
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(cacheClearResponse{Cleared: "staging-memory"})
+}
+
+func (a *apiService) handleClearStagingDiskCache(w http.ResponseWriter, r *http.Request) {
+	ctx, err := auth.FromRequest(r.Context(), a.db, a.cache, a.cnf.JWT.Secret, r)
+	if err != nil || auth.GetUser(ctx) == 0 {
+		http.Error(w, `{"error":"unauthorized"}`, http.StatusUnauthorized)
+		return
+	}
+	if a.uploadStagingCache != nil {
+		a.uploadStagingCache.FlushDisk()
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(cacheClearResponse{Cleared: "staging-disk"})
 }
