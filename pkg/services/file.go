@@ -2250,15 +2250,17 @@ func (e *extendedService) FilesStream(w http.ResponseWriter, r *http.Request, fi
 	}
 
 	contentLength := end - start + 1
+	isWholeFile := start == 0 && end == *file.Size-1
+	cacheEligible := isWholeFile && e.api.fileCache != nil && e.api.fileCache.Enabled()
 	if e.api.activity != nil && activityID != "" {
 		e.api.activity.Update(activityID, func(op *activity.Operation) {
 			op.BytesTotal = contentLength
 			op.Phase = "streaming-file"
 			op.CacheName = "read"
-			if start != 0 || end != *file.Size-1 || e.api.fileCache == nil || !e.api.fileCache.Enabled() {
-				op.CacheAction = "bypass"
-			} else {
+			if cacheEligible {
 				op.CacheAction = "miss"
+			} else {
+				op.CacheAction = "bypass"
 			}
 		})
 	}
@@ -2331,9 +2333,8 @@ func (e *extendedService) FilesStream(w http.ResponseWriter, r *http.Request, fi
 				if err != nil {
 					return nil, err
 				}
-				// Only a whole-file read can populate the cache: a partial read would
-				// store a truncated entry.
-				if start != 0 || end != *file.Size-1 || e.api.fileCache == nil || !e.api.fileCache.Enabled() {
+				// Cache-eligible streams tee bytes into the read cache as they go.
+				if !cacheEligible {
 					return lr, nil
 				}
 				cacheWriter, err := e.api.fileCache.Store(fileId, *file.Size)
