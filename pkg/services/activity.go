@@ -82,6 +82,68 @@ func (a *apiService) ActivityStream(ctx context.Context) (*api.ActivityStreamOKH
 	}, nil
 }
 
+func (e *extendedService) ActivityStream(w http.ResponseWriter, r *http.Request) {
+	cookie, err := r.Cookie(authCookieName)
+	if err != nil {
+		http.Error(w, "missing token or authash", http.StatusUnauthorized)
+		return
+	}
+	claims, err := auth.VerifyUser(r.Context(), e.api.db, e.api.cache, e.api.cnf.JWT.Secret, cookie.Value)
+	if err != nil {
+		http.Error(w, "invalid token", http.StatusUnauthorized)
+		return
+	}
+	ctx := auth.WithClaims(r.Context(), claims)
+	serveActivityStream(w, ctx, func() (*api.ActivitySnapshot, error) {
+		return e.api.ActivitySnapshot(ctx)
+	})
+}
+
+func serveActivityStream(w http.ResponseWriter, ctx context.Context, snapshot func() (*api.ActivitySnapshot, error)) {
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		http.Error(w, "Streaming not supported", http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Connection", "keep-alive")
+	w.Header().Set("X-Accel-Buffering", "no")
+	w.WriteHeader(http.StatusOK)
+
+	writeSnapshot := func() error {
+		value, err := snapshot()
+		if err != nil {
+			return err
+		}
+		data, err := json.Marshal(value)
+		if err != nil {
+			return err
+		}
+		if _, err := fmt.Fprintf(w, "data: %s\n\n", data); err != nil {
+			return err
+		}
+		flusher.Flush()
+		return nil
+	}
+	if err := writeSnapshot(); err != nil {
+		return
+	}
+
+	ticker := time.NewTicker(activityPollInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			if err := writeSnapshot(); err != nil {
+				return
+			}
+		}
+	}
+}
+
 func toAPIActivityOperation(op activity.Operation) api.ActivityOperation {
 	result := api.ActivityOperation{
 		ID:        op.ID,

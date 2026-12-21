@@ -8,9 +8,86 @@ import (
 	"time"
 )
 
+func TestBeginQueuesWhenPerKeyLimitIsFull(t *testing.T) {
+	g := NewWithQueue(8, 1, 1, time.Second, time.Now)
+	finish, err := g.Begin(context.Background(), "file1")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	started := make(chan struct{})
+	acquired := make(chan func(bool), 1)
+	go func() {
+		close(started)
+		release, err := g.Begin(context.Background(), "file1")
+		if err != nil {
+			acquired <- nil
+			return
+		}
+		acquired <- release
+	}()
+	<-started
+
+	select {
+	case release := <-acquired:
+		if release != nil {
+			release(false)
+		}
+		t.Fatal("second request bypassed the active limit instead of waiting")
+	case <-time.After(20 * time.Millisecond):
+	}
+
+	finish(false)
+	select {
+	case release := <-acquired:
+		if release == nil {
+			t.Fatal("queued request failed after a slot opened")
+		}
+		release(false)
+	case <-time.After(time.Second):
+		t.Fatal("queued request was not admitted after a slot opened")
+	}
+}
+
+func TestQueueIsBoundedAndCancellationRemovesWaiter(t *testing.T) {
+	g := NewWithQueue(8, 1, 1, time.Second, time.Now)
+	finish, err := g.Begin(context.Background(), "file1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	waiterDone := make(chan error, 1)
+	go func() {
+		_, err := g.Begin(ctx, "file1")
+		waiterDone <- err
+	}()
+
+	deadline := time.Now().Add(time.Second)
+	for {
+		g.mu.Lock()
+		queued := g.queued
+		g.mu.Unlock()
+		if queued == 1 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("request did not enter the queue")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if _, err := g.Begin(context.Background(), "file1"); !errors.Is(err, ErrBusy) {
+		t.Fatalf("request beyond queue capacity returned %v, want ErrBusy", err)
+	}
+	cancel()
+	if err := <-waiterDone; !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled waiter returned %v", err)
+	}
+	finish(false)
+}
+
 func TestStartupStormUnavailableThenReady(t *testing.T) {
 	now := time.Unix(100, 0)
-	g := New(8, 2, func() time.Time { return now })
+	g := NewWithQueue(8, 2, 0, time.Second, func() time.Time { return now })
 	finish, err := g.Begin(context.Background(), "auth")
 	if err != nil {
 		t.Fatal(err)
