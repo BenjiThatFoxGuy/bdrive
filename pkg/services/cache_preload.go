@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 
+	"github.com/tgdrive/teldrive/internal/activity"
 	"github.com/tgdrive/teldrive/internal/auth"
 	"github.com/tgdrive/teldrive/internal/logging"
 	"github.com/tgdrive/teldrive/internal/reader"
@@ -95,14 +96,13 @@ func (a *apiService) HandlePreloadToCache(w http.ResponseWriter, r *http.Request
 	bgCtx := context.Background()
 	bgCtx = logging.WithContext(bgCtx, logging.Component("PRELOAD"))
 	logger := logging.FromContext(bgCtx)
-	tgSession := auth.GetJWTUser(ctx).TgSession
 
 	go func() {
 		for _, file := range toPreload {
 			if a.fileCache.Has(file.ID) {
 				continue
 			}
-			a.preloadOneFile(bgCtx, logger, userId, tgSession, file)
+			a.preloadOneFile(bgCtx, logger, userId, file)
 		}
 	}()
 
@@ -110,13 +110,37 @@ func (a *apiService) HandlePreloadToCache(w http.ResponseWriter, r *http.Request
 	_ = json.NewEncoder(w).Encode(preloadResponse{Queued: queued})
 }
 
-func (a *apiService) preloadOneFile(ctx context.Context, logger *zap.Logger, userId int64, tgSession string, file models.File) {
+func (a *apiService) preloadOneFile(ctx context.Context, logger *zap.Logger, userId int64, file models.File) {
+	// Register with the activity tracker so the preload is visible.
+	var activityID string
+	if a.activity != nil {
+		activityID = a.activity.Start(activity.Operation{
+			UserID:      userId,
+			Kind:        "preload",
+			Phase:       "resolving-client",
+			FileID:      file.ID,
+			FileName:    file.Name,
+			BytesTotal:  *file.Size,
+			Source:      "web",
+			CacheName:   "read",
+			CacheAction: "write",
+		})
+		defer func() {
+			if activityID != "" {
+				a.activity.Finish(activityID)
+			}
+		}()
+	}
+
 	logger.Info("preload.start", zap.String("file_id", file.ID), zap.String("name", file.Name), zap.Int64("size", *file.Size))
 
 	middlewares := tgc.NewMiddleware(&a.cnf.TG, tgc.WithRetry(2), tgc.WithRateLimit(), tgc.WithFloodWait())
 	candidates, err := a.telegramClientCandidates(ctx, userId, tgc.BotOpStream, middlewares...)
 	if err != nil {
 		logger.Error("preload.client_failed", zap.String("file_id", file.ID), zap.Error(err))
+		if a.activity != nil && activityID != "" {
+			a.activity.Fail(activityID, err)
+		}
 		return
 	}
 	if len(candidates) == 0 {
@@ -125,6 +149,12 @@ func (a *apiService) preloadOneFile(ctx context.Context, logger *zap.Logger, use
 	}
 
 	candidate := candidates[0]
+	if a.activity != nil && activityID != "" {
+		a.activity.Update(activityID, func(op *activity.Operation) {
+			op.Phase = "telegram-download"
+		})
+	}
+
 	run := func(ctx context.Context) error {
 		parts, err := getParts(ctx, candidate.client, a.cache, &file)
 		if err != nil {
@@ -138,11 +168,17 @@ func (a *apiService) preloadOneFile(ctx context.Context, logger *zap.Logger, use
 
 		cacheWriter, err := a.fileCache.Store(file.ID, *file.Size)
 		if err != nil {
-			// File too large or cache full - skip silently.
 			_, _ = io.Copy(io.Discard, lr)
 			return nil
 		}
-		if _, err := io.Copy(cacheWriter, lr); err != nil {
+
+		// Wrap the reader so activity BytesDone updates live.
+		var src io.Reader = lr
+		if a.activity != nil && activityID != "" {
+			src = withActivityProgress(lr, a.activity, activityID)
+		}
+
+		if _, err := io.Copy(cacheWriter, src); err != nil {
 			_ = cacheWriter.Close()
 			return err
 		}
@@ -150,10 +186,18 @@ func (a *apiService) preloadOneFile(ctx context.Context, logger *zap.Logger, use
 			return err
 		}
 		logger.Info("preload.done", zap.String("file_id", file.ID), zap.String("name", file.Name))
+		if a.activity != nil && activityID != "" {
+			a.activity.Update(activityID, func(op *activity.Operation) {
+				op.Phase = "cached"
+			})
+		}
 		return nil
 	}
 
 	if err := runWithCandidate(ctx, candidate, run); err != nil {
 		logger.Error("preload.failed", zap.String("file_id", file.ID), zap.Error(err))
+		if a.activity != nil && activityID != "" {
+			a.activity.Fail(activityID, err)
+		}
 	}
 }
