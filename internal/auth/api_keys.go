@@ -27,6 +27,11 @@ func WithRequestMetadata(ctx context.Context, ip, userAgent string) context.Cont
 	return context.WithValue(ctx, requestMetadataKey{}, requestMetadata{ip: ip, userAgent: userAgent})
 }
 
+func RequestUserAgent(ctx context.Context) string {
+	metadata, _ := ctx.Value(requestMetadataKey{}).(requestMetadata)
+	return metadata.userAgent
+}
+
 func RequestMetadataMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		metadata := requestMetadataFrom(r)

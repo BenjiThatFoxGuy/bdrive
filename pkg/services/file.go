@@ -18,6 +18,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/gotd/td/tg"
 	"github.com/jackc/pgx/v5/pgtype"
+	"github.com/tgdrive/teldrive/internal/activity"
 	"github.com/tgdrive/teldrive/internal/api"
 	"github.com/tgdrive/teldrive/internal/appcontext"
 	"github.com/tgdrive/teldrive/internal/auth"
@@ -2108,9 +2109,27 @@ func (e *extendedService) FilesStream(w http.ResponseWriter, r *http.Request, fi
 			session.Session = owner.Session
 		}
 	}
+	activityID := ""
+	var activityErr error
+	if e.api.activity != nil && session != nil {
+		activityID = e.api.activity.Start(activity.Operation{
+			UserID: session.UserId, Kind: "download",
+			Source: string(classifyActivitySource(r.UserAgent(), isFileShareActivity(ctx))),
+			Phase:  "resolving-file", FileID: fileId, UserAgent: r.UserAgent(),
+		})
+		defer func() {
+			if activityErr != nil {
+				e.api.activity.Fail(activityID, activityErr)
+			} else {
+				e.api.activity.Finish(activityID)
+			}
+		}()
+		w = &activityResponseWriter{ResponseWriter: w, tracker: e.api.activity, id: activityID}
+	}
 	// Protect DB and Telegram setup separately from long-running stream bodies.
 	finish, err := streamSetupAdmission.Begin(ctx, fmt.Sprintf("owner:%d", session.UserId))
 	if err != nil {
+		activityErr = err
 		writeStreamError(w, err)
 		return
 	}
@@ -2119,6 +2138,7 @@ func (e *extendedService) FilesStream(w http.ResponseWriter, r *http.Request, fi
 	fileKey := fmt.Sprintf("file:%d:%s", session.UserId, fileId)
 	finishFile, err := streamSetupAdmission.Begin(ctx, fileKey)
 	if err != nil {
+		activityErr = err
 		writeStreamError(w, err)
 		return
 	}
@@ -2134,16 +2154,36 @@ func (e *extendedService) FilesStream(w http.ResponseWriter, r *http.Request, fi
 
 	if err != nil {
 		setupFailed = streamStatus(err) == 503
+		activityErr = err
 		writeStreamError(w, err)
 		return
+	}
+	if e.api.activity != nil && activityID != "" {
+		e.api.activity.Update(activityID, func(op *activity.Operation) {
+			op.FileName = file.Name
+			if file.Size != nil {
+				op.FileSize = *file.Size
+				op.BytesTotal = *file.Size
+			}
+			op.Phase = "preparing-download"
+		})
 	}
 
 	// Inline files (OS metadata stored in file_metadata) are served directly
 	// from the database, bypassing Telegram and ValidateStream entirely.
 	if inlineContent, metaErr := getInlineContent(ctx, e.api.db, fileId, file.Name); metaErr != nil {
+		activityErr = metaErr
 		writeStreamError(w, metaErr)
 		return
 	} else if inlineContent != nil {
+		if e.api.activity != nil && activityID != "" {
+			e.api.activity.Update(activityID, func(op *activity.Operation) {
+				op.Phase = "serving-inline-file"
+				op.BytesTotal = int64(len(inlineContent))
+				op.CacheName = "read"
+				op.CacheAction = "bypass"
+			})
+		}
 		e.serveInlineContent(w, r, file, inlineContent)
 		setupTimer.Stop()
 		finish(false)
@@ -2205,6 +2245,18 @@ func (e *extendedService) FilesStream(w http.ResponseWriter, r *http.Request, fi
 	}
 
 	contentLength := end - start + 1
+	if e.api.activity != nil && activityID != "" {
+		e.api.activity.Update(activityID, func(op *activity.Operation) {
+			op.BytesTotal = contentLength
+			op.Phase = "streaming-file"
+			op.CacheName = "read"
+			if start != 0 || end != *file.Size-1 || e.api.fileCache == nil || !e.api.fileCache.Enabled() {
+				op.CacheAction = "bypass"
+			} else {
+				op.CacheAction = "miss"
+			}
+		})
+	}
 	prepare := func() {
 		setupTimer.Stop()
 		finish(false)
@@ -2234,6 +2286,7 @@ func (e *extendedService) FilesStream(w http.ResponseWriter, r *http.Request, fi
 	middlewares := tgc.NewMiddleware(&e.api.cnf.TG, tgc.WithRetry(1), tgc.WithRateLimit())
 	candidates, err := e.api.telegramClientCandidates(ctx, session.UserId, tgc.BotOpStream, middlewares...)
 	if err != nil {
+		activityErr = err
 		setupFailed = streamStatus(err) == 503
 		logger.Error("stream.client_failed", zap.Error(err))
 		writeStreamError(w, err)
@@ -2248,7 +2301,22 @@ func (e *extendedService) FilesStream(w http.ResponseWriter, r *http.Request, fi
 			func(ctx context.Context) (io.ReadCloser, error) {
 				// Already cached locally: serve the range without touching Telegram.
 				if cached, ok := e.openCachedFile(fileId, start, contentLength); ok {
+					if e.api.activity != nil && activityID != "" {
+						e.api.activity.Update(activityID, func(op *activity.Operation) {
+							op.Phase = "serving-cached-file"
+							op.CacheAction = "hit"
+							if entry, ok := cached.(*cacheEntryReader); ok && entry.entry != nil {
+								op.CacheTier = string(entry.entry.Tier)
+							}
+						})
+					}
 					return cached, nil
+				}
+				if e.api.activity != nil && activityID != "" {
+					e.api.activity.Update(activityID, func(op *activity.Operation) {
+						op.Phase = "telegram-download"
+						op.Telegram = e.api.telegramActivity(ctx, session.UserId, file.ChannelId, candidate.botID, "download")
+					})
 				}
 				parts, err := getParts(ctx, candidate.client, e.api.cache, file)
 				if err != nil {
@@ -2268,6 +2336,12 @@ func (e *extendedService) FilesStream(w http.ResponseWriter, r *http.Request, fi
 					// ErrSkipped (too large) and friends: just stream it.
 					return lr, nil
 				}
+				if e.api.activity != nil && activityID != "" {
+					e.api.activity.Update(activityID, func(op *activity.Operation) {
+						op.CacheAction = "write"
+						op.CacheTier = ""
+					})
+				}
 				return &cacheTeeCloser{Reader: io.TeeReader(lr, cacheWriter), src: lr, cache: cacheWriter}, nil
 			}, prepare, logger)
 		if err == nil || committed {
@@ -2278,6 +2352,7 @@ func (e *extendedService) FilesStream(w http.ResponseWriter, r *http.Request, fi
 		}
 	}
 	if err != nil {
+		activityErr = err
 		logger.Error("stream.failed", zap.Error(err), zap.Bool("committed", committed))
 		setupFailed = streamStatus(err) == 503 && !errors.Is(err, context.Canceled)
 		if committed {
@@ -2356,7 +2431,7 @@ func (e *extendedService) SharesStream(w http.ResponseWriter, r *http.Request, s
 		http.Error(w, err.Error(), http.StatusUnauthorized)
 		return
 	}
-	e.FilesStream(w, r, fileId, share.UserId)
+	e.FilesStream(w, r.WithContext(withFileShareActivity(r.Context())), fileId, share.UserId)
 }
 
 func (a *apiService) FilesStream(ctx context.Context, params api.FilesStreamParams) (api.FilesStreamRes, error) {

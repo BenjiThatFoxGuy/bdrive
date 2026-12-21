@@ -19,6 +19,7 @@ import (
 	"go.uber.org/zap"
 
 	ht "github.com/ogen-go/ogen/http"
+	"github.com/tgdrive/teldrive/internal/activity"
 	"github.com/tgdrive/teldrive/internal/api"
 	"github.com/tgdrive/teldrive/internal/auth"
 	"github.com/tgdrive/teldrive/internal/cache"
@@ -52,6 +53,7 @@ type apiService struct {
 	// fileCache holds decrypted file contents so a repeat request for the same
 	// file does not go back to Telegram. Nil when disabled.
 	fileCache *filecache.Cache
+	activity  *activity.Tracker
 	// uploadStagingCache holds incoming unencrypted parts until dedup or
 	// materialization is decided. Unlike fileCache, it is always enabled.
 	uploadStagingCache *filecache.Cache
@@ -240,6 +242,7 @@ func NewApiService(db *gorm.DB,
 		dedup:              newDedupManager(),
 		zipSlots:           zipSlots,
 		fileCache:          fileCache,
+		activity:           activity.New(),
 		uploadStagingCache: uploadStagingCache,
 	}
 }
