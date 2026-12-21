@@ -261,6 +261,10 @@ type extendedMiddleware struct {
 }
 
 func (m *extendedMiddleware) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodGet && r.URL.Path == "/activity/stream" {
+		m.srv.ActivityStream(w, r)
+		return
+	}
 	// Thumbnail endpoints (not in OGen spec - raw binary streaming).
 	if r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/files/thumb/") {
 		fileId := strings.TrimPrefix(r.URL.Path, "/files/thumb/")
