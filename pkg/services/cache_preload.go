@@ -47,7 +47,7 @@ func (a *apiService) HandlePreloadToCache(w http.ResponseWriter, r *http.Request
 	if req.FolderID != "" {
 		var children []models.File
 		if err := a.db.WithContext(ctx).
-			Where("parent_id = ? AND user_id = ? AND type = ?", req.FolderID, userId, "file").
+			Where("parent_id = ? AND user_id = ? AND type = ? AND status = 'active'", req.FolderID, userId, "file").
 			Select("id").Find(&children).Error; err == nil {
 			for _, child := range children {
 				req.FileIDs = append(req.FileIDs, child.ID)
@@ -73,7 +73,7 @@ func (a *apiService) HandlePreloadToCache(w http.ResponseWriter, r *http.Request
 			continue
 		}
 		var file models.File
-		if err := a.db.WithContext(ctx).Where("id = ? AND user_id = ?", id, userId).First(&file).Error; err != nil {
+		if err := a.db.WithContext(ctx).Where("id = ? AND user_id = ? AND status = 'active'", id, userId).First(&file).Error; err != nil {
 			continue
 		}
 		if file.Type == "folder" || file.Size == nil || *file.Size <= 0 {
