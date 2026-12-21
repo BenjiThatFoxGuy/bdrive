@@ -4,8 +4,11 @@ import (
 	"bufio"
 	"context"
 	"io"
+	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/tgdrive/teldrive/internal/activity"
 	"github.com/tgdrive/teldrive/internal/api"
@@ -54,6 +57,51 @@ func TestActivitySnapshotIsScopedToAuthenticatedUser(t *testing.T) {
 	if snapshot.Operations[0].BytesDone != 24 {
 		t.Fatalf("bytesDone = %d, want 24", snapshot.Operations[0].BytesDone)
 	}
+}
+
+func TestActivityStreamFlushesInitialSnapshot(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	recorder := &flushRecorder{ResponseRecorder: httptest.NewRecorder(), flushed: make(chan struct{})}
+	finished := make(chan struct{})
+	go func() {
+		serveActivityStream(recorder, ctx, func() (*api.ActivitySnapshot, error) {
+			return &api.ActivitySnapshot{Operations: []api.ActivityOperation{{ID: "op-1"}}}, nil
+		})
+		close(finished)
+	}()
+
+	select {
+	case <-recorder.flushed:
+	case <-time.After(time.Second):
+		cancel()
+		t.Fatal("initial SSE snapshot was not flushed promptly")
+	}
+	cancel()
+	select {
+	case <-finished:
+	case <-time.After(time.Second):
+		t.Fatal("stream handler did not stop after request cancellation")
+	}
+	if recorder.Code != 200 || recorder.Header().Get("Content-Type") != "text/event-stream" {
+		t.Fatalf("unexpected response: status=%d headers=%v", recorder.Code, recorder.Header())
+	}
+	if recorder.Header().Get("X-Accel-Buffering") != "no" {
+		t.Fatalf("X-Accel-Buffering = %q, want no", recorder.Header().Get("X-Accel-Buffering"))
+	}
+	if !strings.Contains(recorder.Body.String(), `data: {"operations":[{"id":"op-1"`) {
+		t.Fatalf("initial snapshot missing from SSE body: %q", recorder.Body.String())
+	}
+}
+
+type flushRecorder struct {
+	*httptest.ResponseRecorder
+	flushed chan struct{}
+	once    sync.Once
+}
+
+func (r *flushRecorder) Flush() {
+	r.ResponseRecorder.Flush()
+	r.once.Do(func() { close(r.flushed) })
 }
 
 func TestActivityStreamSendsSnapshotAsSSE(t *testing.T) {
