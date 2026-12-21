@@ -87,7 +87,7 @@ func TestQueueIsBoundedAndCancellationRemovesWaiter(t *testing.T) {
 
 func TestStartupStormUnavailableThenReady(t *testing.T) {
 	now := time.Unix(100, 0)
-	g := New(8, 2, func() time.Time { return now })
+	g := NewWithQueue(8, 2, 0, time.Second, func() time.Time { return now })
 	finish, err := g.Begin(context.Background(), "auth")
 	if err != nil {
 		t.Fatal(err)
