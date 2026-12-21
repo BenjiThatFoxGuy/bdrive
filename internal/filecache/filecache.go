@@ -66,8 +66,11 @@ type Entry struct {
 
 // TierStats reports what one tier is currently holding.
 type TierStats struct {
-	Bytes   int64
-	Entries int
+	Bytes         int64
+	MaxBytes      int64
+	ReservedBytes int64
+	Entries       int
+	OverBudget    bool
 	// Evictions is the running count of entries dropped for budget or TTL.
 	Evictions int64
 }
@@ -541,7 +544,11 @@ func (t *memTier) evictExpired() {
 func (t *memTier) stats() TierStats {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	return TierStats{Bytes: t.bytes, Entries: len(t.items), Evictions: t.evictions}
+	return TierStats{
+		Bytes: t.bytes, MaxBytes: t.maxBytes, ReservedBytes: t.reserved,
+		Entries: len(t.items), OverBudget: t.bytes+t.reserved > t.maxBytes,
+		Evictions: t.evictions,
+	}
 }
 
 // --- disk tier ---
@@ -862,5 +869,9 @@ func (t *diskTier) evictExpired() {
 func (t *diskTier) stats() TierStats {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	return TierStats{Bytes: t.bytes, Entries: len(t.items), Evictions: t.evictions}
+	return TierStats{
+		Bytes: t.bytes, MaxBytes: t.maxBytes, ReservedBytes: t.reserved,
+		Entries: len(t.items), OverBudget: t.bytes+t.reserved > t.maxBytes,
+		Evictions: t.evictions,
+	}
 }

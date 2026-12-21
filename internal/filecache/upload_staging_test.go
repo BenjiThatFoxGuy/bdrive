@@ -102,3 +102,33 @@ func TestPinnedUploadCapacityOverflowsGracefully(t *testing.T) {
 		t.Fatal("DeletePinned did not remove the staged part")
 	}
 }
+
+func TestStatsReportReservedBytesAndSoftOverflow(t *testing.T) {
+	cfg := testConfig(t, t.TempDir())
+	cfg.MemoryMaxBytes = 2
+	cfg.MemoryMaxFileByte = 2
+	cfg.DiskMaxBytes = 4
+	cfg.DiskMaxFileByte = 32
+	c, err := New(cfg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	writer, err := c.StorePinned("upload/part-1", 8)
+	if err != nil {
+		t.Fatalf("StorePinned = %v", err)
+	}
+	before := c.Stats().Disk
+	if before.MaxBytes != 4 || before.ReservedBytes != 8 || !before.OverBudget {
+		t.Fatalf("in-flight disk stats = %+v, want max=4 reserved=8 overBudget=true", before)
+	}
+	if _, err := writer.Write([]byte("12345678")); err != nil {
+		t.Fatal(err)
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if after := c.Stats().Disk; after.Bytes != 8 || after.ReservedBytes != 0 || !after.OverBudget {
+		t.Fatalf("stored disk stats = %+v, want bytes=8 reserved=0 overBudget=true", after)
+	}
+}
