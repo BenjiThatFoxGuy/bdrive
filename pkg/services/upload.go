@@ -104,7 +104,9 @@ func (a *apiService) UploadsDelete(ctx context.Context, params api.UploadsDelete
 		return &api.ErrorStatusCode{StatusCode: 500, Response: api.Error{Message: err.Error(), Code: 500}}
 	}
 	for _, stage := range stages {
-		a.uploadStagingCache.DeletePinned(stage.StageKey)
+		if a.uploadStagingCache != nil {
+			a.uploadStagingCache.DeletePinned(stage.StageKey)
+		}
 	}
 	return nil
 }

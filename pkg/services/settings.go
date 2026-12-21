@@ -123,6 +123,7 @@ func (a *apiService) handlePutTelegramAccountSettings(w http.ResponseWriter, r *
 		http.Error(w, `{"error":"failed to save settings"}`, http.StatusInternalServerError)
 		return
 	}
+	a.InvalidateAccountMode()
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(req)
 }

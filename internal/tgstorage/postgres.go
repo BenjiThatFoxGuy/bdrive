@@ -56,9 +56,9 @@ func (s *PostgresStorage) LoadSession(ctx context.Context) ([]byte, error) {
 	return entry.Value, nil
 }
 
-// StoreSession saves session data to PostgreSQL
+// StoreSession saves session data to PostgreSQL and invalidates the cache.
 func (s *PostgresStorage) StoreSession(ctx context.Context, data []byte) error {
-	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		if err := tx.Exec(`
 			INSERT INTO teldrive.kv (key, value, created_at)
 			VALUES (?, ?, ?)
@@ -70,6 +70,10 @@ func (s *PostgresStorage) StoreSession(ctx context.Context, data []byte) error {
 		}
 		return nil
 	})
+	if err == nil && s.cache != nil {
+		_ = s.cache.Delete(ctx, cache.Key("session", s.key))
+	}
+	return err
 }
 
 // Type returns the storage type

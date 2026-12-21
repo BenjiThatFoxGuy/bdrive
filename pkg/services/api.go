@@ -57,6 +57,8 @@ type apiService struct {
 	// uploadStagingCache holds incoming unencrypted parts until dedup or
 	// materialization is decided. Unlike fileCache, it is always enabled.
 	uploadStagingCache *filecache.Cache
+	// accountMode caches the parsed Telegram account routing preference.
+	accountMode accountModeCache
 }
 
 func (a *apiService) newMiddlewares(ctx context.Context, retries int) []telegram.Middleware {
