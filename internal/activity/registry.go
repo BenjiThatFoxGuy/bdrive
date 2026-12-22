@@ -57,6 +57,7 @@ type Tracker struct {
 	mu       sync.Mutex
 	sequence atomic.Uint64
 	ops      map[string]Operation
+	cancels  map[string]func()
 	now      func() time.Time
 	errorTTL time.Duration
 }
@@ -70,6 +71,11 @@ func New() *Tracker {
 }
 
 func (t *Tracker) Start(op Operation) string {
+	return t.StartCancelable(op, nil)
+}
+
+// StartCancelable registers a user-owned operation with an optional cancel function.
+func (t *Tracker) StartCancelable(op Operation, cancel func()) string {
 	if t == nil {
 		return ""
 	}
@@ -85,8 +91,32 @@ func (t *Tracker) Start(op Operation) string {
 	op.ID = "activity-" + strconv.FormatUint(t.sequence.Add(1), 10)
 	t.mu.Lock()
 	t.ops[op.ID] = op
+	if cancel != nil {
+		if t.cancels == nil {
+			t.cancels = make(map[string]func())
+		}
+		t.cancels[op.ID] = cancel
+	}
 	t.mu.Unlock()
 	return op.ID
+}
+
+// Cancel requests cancellation for an active preload owned by userID.
+func (t *Tracker) Cancel(id string, userID int64) bool {
+	if t == nil || id == "" {
+		return false
+	}
+	t.mu.Lock()
+	op, ok := t.ops[id]
+	cancel := t.cancels[id]
+	if !ok || op.UserID != userID || !strings.HasPrefix(op.Phase, "preload-") || op.Error != "" || cancel == nil {
+		t.mu.Unlock()
+		return false
+	}
+	delete(t.cancels, id)
+	t.mu.Unlock()
+	cancel()
+	return true
 }
 
 func (t *Tracker) Update(id string, update func(*Operation)) {
@@ -109,6 +139,7 @@ func (t *Tracker) Finish(id string) {
 	}
 	t.mu.Lock()
 	delete(t.ops, id)
+	delete(t.cancels, id)
 	t.mu.Unlock()
 }
 

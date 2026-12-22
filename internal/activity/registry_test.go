@@ -9,10 +9,10 @@ import (
 func TestTrackerScopesProgressAndRemovesFinishedOperations(t *testing.T) {
 	tracker := New()
 	id := tracker.Start(Operation{
-		UserID:    12,
-		Kind:      "download",
-		Source:    "rclone",
-		Phase:     "telegram-download",
+		UserID:     12,
+		Kind:       "download",
+		Source:     "rclone",
+		Phase:      "telegram-download",
 		BytesTotal: 1024,
 	})
 	tracker.Update(id, func(op *Operation) {
@@ -34,6 +34,30 @@ func TestTrackerScopesProgressAndRemovesFinishedOperations(t *testing.T) {
 	tracker.Finish(id)
 	if got := tracker.Snapshot(12); len(got) != 0 {
 		t.Fatalf("finished operation remained visible: %+v", got)
+	}
+}
+
+func TestCancelOnlyCancelsOwnedActivePreloads(t *testing.T) {
+	tracker := New()
+	cancelled := false
+	id := tracker.StartCancelable(Operation{UserID: 41, Kind: "download", Phase: "preload-queued"}, func() { cancelled = true })
+	if tracker.Cancel(id, 42) || tracker.Cancel("missing", 41) {
+		t.Fatal("cancelled an unowned or unknown preload")
+	}
+	if !tracker.Cancel(id, 41) || !cancelled {
+		t.Fatal("owner could not cancel preload")
+	}
+	if tracker.Cancel(id, 41) {
+		t.Fatal("same preload was cancelled twice")
+	}
+}
+
+func TestCancelRejectsNonPreloadOperations(t *testing.T) {
+	tracker := New()
+	cancelled := false
+	id := tracker.StartCancelable(Operation{UserID: 41, Kind: "download"}, func() { cancelled = true })
+	if tracker.Cancel(id, 41) || cancelled {
+		t.Fatal("cancelled a non-preload operation")
 	}
 }
 
