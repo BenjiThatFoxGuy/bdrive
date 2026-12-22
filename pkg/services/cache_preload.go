@@ -92,17 +92,38 @@ func (a *apiService) HandlePreloadToCache(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	// Detach from the request context so the work continues after the response.
-	bgCtx := context.Background()
-	bgCtx = logging.WithContext(bgCtx, logging.Component("PRELOAD"))
+	// Detach from the request context so work survives the response, while keeping
+	// one independently cancellable activity for every file in this batch.
+	bgCtx := logging.WithContext(context.Background(), logging.Component("PRELOAD"))
 	logger := logging.FromContext(bgCtx)
+	type queuedPreload struct {
+		file       models.File
+		ctx        context.Context
+		cancel     context.CancelFunc
+		activityID string
+	}
+	queuedFiles := make([]queuedPreload, 0, len(toPreload))
+	for _, file := range toPreload {
+		fileCtx, cancel := context.WithCancel(bgCtx)
+		var activityID string
+		if a.activity != nil {
+			activityID = a.activity.StartCancelable(activity.Operation{
+				UserID: userId, Kind: "download", Phase: "preload-queued", FileID: file.ID,
+				FileName: file.Name, BytesTotal: *file.Size, Source: "web",
+				CacheName: "read", CacheAction: "write",
+			}, cancel)
+		}
+		queuedFiles = append(queuedFiles, queuedPreload{file: file, ctx: fileCtx, cancel: cancel, activityID: activityID})
+	}
 
 	go func() {
-		for _, file := range toPreload {
-			if a.fileCache.Has(file.ID) {
-				continue
+		for _, queued := range queuedFiles {
+			if queued.ctx.Err() == nil && !a.fileCache.Has(queued.file.ID) {
+				a.preloadOneFile(queued.ctx, logger, userId, queued.file, queued.activityID)
+			} else if queued.activityID != "" {
+				a.activity.Finish(queued.activityID)
 			}
-			a.preloadOneFile(bgCtx, logger, userId, file)
+			queued.cancel()
 		}
 	}()
 
@@ -110,27 +131,25 @@ func (a *apiService) HandlePreloadToCache(w http.ResponseWriter, r *http.Request
 	_ = json.NewEncoder(w).Encode(preloadResponse{Queued: queued})
 }
 
-func (a *apiService) preloadOneFile(ctx context.Context, logger *zap.Logger, userId int64, file models.File) {
-	// Register with the activity tracker so the preload is visible.
-	var activityID string
-	if a.activity != nil {
-		activityID = a.activity.Start(activity.Operation{
-			UserID:      userId,
-			Kind:        "preload",
-			Phase:       "resolving-client",
-			FileID:      file.ID,
-			FileName:    file.Name,
-			BytesTotal:  *file.Size,
-			Source:      "web",
-			CacheName:   "read",
-			CacheAction: "write",
-		})
-		defer func() {
-			if activityID != "" {
-				a.activity.Finish(activityID)
-			}
-		}()
+func (a *apiService) HandleCancelPreload(w http.ResponseWriter, r *http.Request, id string) {
+	ctx, err := auth.FromRequest(r.Context(), a.db, a.cache, a.cnf.JWT.Secret, r)
+	if err != nil || auth.GetUser(ctx) == 0 {
+		http.Error(w, `{"error":"unauthorized"}`, http.StatusUnauthorized)
+		return
 	}
+	if a.activity == nil || !a.activity.Cancel(id, auth.GetUser(ctx)) {
+		http.Error(w, `{"error":"preload is not active or not owned by this user"}`, http.StatusNotFound)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (a *apiService) preloadOneFile(ctx context.Context, logger *zap.Logger, userId int64, file models.File, activityID string) {
+	defer func() {
+		if activityID != "" {
+			a.activity.Finish(activityID)
+		}
+	}()
 
 	logger.Info("preload.start", zap.String("file_id", file.ID), zap.String("name", file.Name), zap.Int64("size", *file.Size))
 
@@ -151,7 +170,7 @@ func (a *apiService) preloadOneFile(ctx context.Context, logger *zap.Logger, use
 	candidate := candidates[0]
 	if a.activity != nil && activityID != "" {
 		a.activity.Update(activityID, func(op *activity.Operation) {
-			op.Phase = "telegram-download"
+			op.Phase = "preload-telegram-download"
 		})
 	}
 
@@ -188,7 +207,7 @@ func (a *apiService) preloadOneFile(ctx context.Context, logger *zap.Logger, use
 		logger.Info("preload.done", zap.String("file_id", file.ID), zap.String("name", file.Name))
 		if a.activity != nil && activityID != "" {
 			a.activity.Update(activityID, func(op *activity.Operation) {
-				op.Phase = "cached"
+				op.Phase = "preload-cached"
 			})
 		}
 		return nil

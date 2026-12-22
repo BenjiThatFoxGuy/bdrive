@@ -407,6 +407,9 @@ func setupServer(cfg *config.ServerCmdConfig, db *gorm.DB, cache cache.Cacher, l
 	mux.Post("/api/cache/preload", func(w http.ResponseWriter, r *http.Request) {
 		apiSrv.HandlePreloadToCache(w, r)
 	})
+	mux.Post("/api/cache/preload/{id}/cancel", func(w http.ResponseWriter, r *http.Request) {
+		apiSrv.HandleCancelPreload(w, r, chi.URLParam(r, "id"))
+	})
 	mux.Mount("/api/uploads/recovery", apiNoStore(apiSrv.UploadRecoveryRouter()))
 	mux.Mount("/api/resolve", apiNoStore(apiSrv.ResolveRouter()))
 	mux.Mount("/api/", http.StripPrefix("/api", apiNoStore(extendedSrv)))
