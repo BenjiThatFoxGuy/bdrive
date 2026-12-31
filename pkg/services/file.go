@@ -403,8 +403,11 @@ func (a *apiService) FilesCreate(ctx context.Context, fileIn *api.FileCreate) (*
 		return a.filesCreate(ctx, fileIn)
 	}
 	request := fmt.Sprintf("create|%s|%s|%s|%d", fileIn.Name, fileIn.ParentId.Value, fileIn.Path.Value, fileIn.Size.Value)
-	return a.commits.run(ctx, sessionKey(auth.GetUser(ctx), uploadID), request, a.commitWait(), func(ctx context.Context) (*api.File, error) {
-		return a.filesCreate(ctx, fileIn)
+	userID := auth.GetUser(ctx)
+	return a.commits.run(ctx, sessionKey(userID, uploadID), request, a.commitWait(), func(ctx context.Context) (*api.File, error) {
+		return a.trackCommit(ctx, userID, fileIn.Name, uploadID, fileIn.Size.Value, func(ctx context.Context) (*api.File, error) {
+			return a.filesCreate(ctx, fileIn)
+		})
 	})
 }
 
@@ -625,6 +628,7 @@ func (a *apiService) filesCreate(ctx context.Context, fileIn *api.FileCreate) (*
 			duplicate = existing
 		}
 		if duplicate != nil {
+			noteDeduplicated(ctx)
 			fileDB.ReferencedFileId = utils.Ptr(duplicate.ID)
 			fileDB.Parts = duplicate.Parts
 			fileDB.ChannelId = duplicate.ChannelId
@@ -1758,8 +1762,11 @@ func (a *apiService) FilesUpdate(ctx context.Context, req *api.FileUpdate, param
 		return a.filesUpdate(ctx, req, params)
 	}
 	request := fmt.Sprintf("update|%s|%d", params.ID, req.Size.Value)
-	return a.commits.run(ctx, sessionKey(auth.GetUser(ctx), req.UploadId.Value), request, a.commitWait(), func(ctx context.Context) (*api.File, error) {
-		return a.filesUpdate(ctx, req, params)
+	userID := auth.GetUser(ctx)
+	return a.commits.run(ctx, sessionKey(userID, req.UploadId.Value), request, a.commitWait(), func(ctx context.Context) (*api.File, error) {
+		return a.trackCommit(ctx, userID, req.Name.Value, req.UploadId.Value, req.Size.Value, func(ctx context.Context) (*api.File, error) {
+			return a.filesUpdate(ctx, req, params)
+		})
 	})
 }
 
@@ -1884,6 +1891,7 @@ func (a *apiService) filesUpdate(ctx context.Context, req *api.FileUpdate, param
 			}
 		}
 		if duplicate != nil {
+			noteDeduplicated(ctx)
 			updateDb.ReferencedFileId = utils.Ptr(duplicate.ID)
 			updateDb.Parts = duplicate.Parts
 			updateDb.ChannelId = duplicate.ChannelId
@@ -2391,9 +2399,10 @@ func (e *extendedService) FilesStream(w http.ResponseWriter, r *http.Request, fi
 					return cached, nil
 				}
 				if e.api.activity != nil && activityID != "" {
+					telegramInfo := e.api.telegramActivity(ctx, session.UserId, file.ChannelId, candidate.botID, "download")
 					e.api.activity.Update(activityID, func(op *activity.Operation) {
 						op.Phase = "telegram-download"
-						op.Telegram = e.api.telegramActivity(ctx, session.UserId, file.ChannelId, candidate.botID, "download")
+						op.Telegram = telegramInfo
 					})
 				}
 				parts, err := getParts(ctx, candidate.client, e.api.cache, file)

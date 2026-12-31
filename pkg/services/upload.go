@@ -251,7 +251,9 @@ func (a *apiService) UploadsUpload(ctx context.Context, req *api.UploadsUploadRe
 			UserID: userId, Kind: "upload-part", Source: string(classifyActivitySource(auth.RequestUserAgent(ctx), false)),
 			Phase: "receiving-part", UploadID: params.ID, FileName: params.FileName,
 			PartNo: params.PartNo, BytesTotal: params.ContentLength, UserAgent: auth.RequestUserAgent(ctx),
+			Quiet: isUploadStageMaterialization(ctx),
 		})
+		ctx = activity.WithOperation(ctx, a.activity, activityID)
 		defer func() {
 			if retErr != nil {
 				a.activity.Fail(activityID, retErr)
@@ -296,7 +298,7 @@ func (a *apiService) UploadsUpload(ctx context.Context, req *api.UploadsUploadRe
 		// fallback helper only retries before this callback, so no body bytes
 		// have been consumed when a bot is selected after user auth failure.
 		var blockHasher *hash.BlockHasher
-		var reader io.Reader = withActivityProgress(req.Content.Data, a.activity, activityID)
+		var reader io.Reader = req.Content.Data
 		if params.Hashing.Value {
 			blockHasher = hash.NewBlockHasher()
 			reader = io.TeeReader(reader, blockHasher)
@@ -308,11 +310,12 @@ func (a *apiService) UploadsUpload(ctx context.Context, req *api.UploadsUploadRe
 		}
 		client := uploadPool.Default(ctx)
 		if a.activity != nil && activityID != "" {
+			telegramInfo := a.telegramActivity(ctx, userId, &channelId, candidate.botID, "upload")
 			a.activity.Update(activityID, func(op *activity.Operation) {
 				op.Phase = "telegram-upload"
 				op.BytesDone = 0
 				op.BytesTotal = fileSize
-				op.Telegram = a.telegramActivity(ctx, userId, &channelId, candidate.botID, "upload")
+				op.Telegram = telegramInfo
 				if isUploadStageMaterialization(ctx) {
 					op.CacheName = "upload-staging"
 					op.CacheAction = "hit"

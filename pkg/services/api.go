@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/go-faster/errors"
@@ -55,6 +56,7 @@ type apiService struct {
 	fileCache *filecache.Cache
 	activity  *activity.Tracker
 	commits   commitJobs
+	botNames  sync.Map // map[int64]string
 	// materializeParts replaces the Telegram transport for staged parts in tests.
 	materializeParts func(context.Context, int64, string, string, []models.Upload) ([]models.Upload, error)
 	// uploadStagingCache holds incoming unencrypted parts until dedup or
@@ -68,12 +70,12 @@ type apiService struct {
 }
 
 func (a *apiService) newMiddlewares(ctx context.Context, retries int) []telegram.Middleware {
-	return tgc.NewMiddleware(&a.cnf.TG,
+	return append(tgc.NewMiddleware(&a.cnf.TG,
 		tgc.WithFloodWait(),
 		tgc.WithRecovery(ctx),
 		tgc.WithRetry(retries),
 		tgc.WithRateLimit(),
-	)
+	), tgc.ActivityNotes())
 }
 
 func (a *apiService) VersionVersion(ctx context.Context) (*api.ApiVersion, error) {

@@ -15,6 +15,7 @@ import (
 
 	"github.com/tgdrive/teldrive/internal/activity"
 	"github.com/tgdrive/teldrive/internal/api"
+	"github.com/tgdrive/teldrive/internal/auth"
 	"github.com/tgdrive/teldrive/internal/crypt"
 	"github.com/tgdrive/teldrive/internal/hash"
 	"github.com/tgdrive/teldrive/internal/logging"
@@ -317,6 +318,22 @@ func (a *apiService) materializeStagedUploads(ctx context.Context, userID int64,
 	if parallel <= 0 {
 		parallel = defaultCommitParallel
 	}
+	var total, sent int64
+	done := 0
+	for _, upload := range uploads {
+		total += upload.Size
+		if upload.PartId != 0 {
+			sent += upload.Size
+			done++
+		}
+	}
+	commit, commitID := activity.Current(ctx)
+	commit.Update(commitID, func(op *activity.Operation) {
+		op.Phase = "sending-to-telegram"
+		op.TotalParts, op.PartsDone = len(uploads), done
+		op.BytesDone, op.BytesTotal = sent, total
+	})
+
 	group, groupCtx := errgroup.WithContext(ctx)
 	group.SetLimit(parallel)
 	for i := range uploads {
@@ -336,7 +353,7 @@ func (a *apiService) materializeStagedUploads(ctx context.Context, userID int64,
 			part, err := a.UploadsUpload(context.WithValue(ctx, uploadStageMaterializationKey{}, true),
 				&api.UploadsUploadReqWithContentType{
 					ContentType: "application/octet-stream",
-					Content:     api.UploadsUploadReq{Data: entry},
+					Content:     api.UploadsUploadReq{Data: withActivityProgress(entry, commit, commitID)},
 				}, api.UploadsUploadParams{
 					ID: uploadID, ContentLength: upload.Size,
 					PartName: upload.Name, FileName: fileName, PartNo: upload.PartNo,
@@ -355,6 +372,7 @@ func (a *apiService) materializeStagedUploads(ctx context.Context, userID int64,
 				return err
 			}
 			a.uploadStagingCache.DeletePinned(stageKeys[upload.PartNo])
+			commit.Update(commitID, func(op *activity.Operation) { op.PartsDone++ })
 			return nil
 		})
 	}
@@ -406,6 +424,40 @@ func deleteStages(tx *gorm.DB, userID int64, uploadID string, stages []models.Up
 		keys[i] = stage.StageKey
 	}
 	return tx.Where("user_id = ? AND upload_id = ? AND stage_key IN ?", userID, uploadID, keys).Delete(&models.UploadStage{}).Error
+}
+
+// trackCommit shows one activity row for the whole of a create or overwrite,
+// from the duplicate check to the saved file.
+func (a *apiService) trackCommit(ctx context.Context, userID int64, name, uploadID string, size int64, fn func(context.Context) (*api.File, error)) (file *api.File, err error) {
+	if a.activity == nil || userID == 0 {
+		return fn(ctx)
+	}
+	agent := auth.RequestUserAgent(ctx)
+	id := a.activity.Start(activity.Operation{
+		UserID: userID, Kind: "upload-commit", Source: string(classifyActivitySource(agent, false)),
+		Phase: "checking-duplicate", FileName: name, UploadID: uploadID, BytesTotal: size, UserAgent: agent,
+	})
+	defer func() {
+		if err != nil {
+			a.activity.Fail(id, err)
+		} else {
+			a.activity.Update(id, func(op *activity.Operation) {
+				op.BytesDone = op.BytesTotal
+				if op.FileName == "" && file != nil {
+					op.FileName = file.Name
+				}
+			})
+			a.activity.Finish(id)
+		}
+	}()
+	return fn(activity.WithOperation(ctx, a.activity, id))
+}
+
+func noteDeduplicated(ctx context.Context) {
+	tracker, id := activity.Current(ctx)
+	tracker.Update(id, func(op *activity.Operation) {
+		op.Detail = "same content already stored, nothing sent to Telegram"
+	})
 }
 
 // queueUnusedParts keeps the rows for messages the finished file does not use

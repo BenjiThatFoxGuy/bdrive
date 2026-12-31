@@ -111,7 +111,7 @@ func (p *ClientPool) dialTelegram(ctx context.Context, userID int64, token, sess
 			}
 			return err
 		}
-	}))
+	}), ActivityNotes())
 
 	var err error
 	if token == "" {

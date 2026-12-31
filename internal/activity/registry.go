@@ -39,7 +39,20 @@ type Operation struct {
 	CacheTier      string
 	FfmpegProgress *float32
 	Error          string
+	PartsDone      int
+	Detail         string
+	FinishedAt     time.Time
+	// Quiet operations are part of a bigger one and stay out of the history.
+	Quiet bool
+	// Computed by Snapshot.
+	IdleSeconds    int
+	BytesPerSecond int64
+
 	errorExpiresAt time.Time
+	note           string
+	updatedAt      time.Time
+	phaseAt        time.Time
+	phaseBytes     int64
 }
 
 // Telegram describes a single Telegram API transfer without credentials.
@@ -58,6 +71,7 @@ type Tracker struct {
 	sequence atomic.Uint64
 	ops      map[string]Operation
 	cancels  map[string]func()
+	history  map[int64][]Operation
 	now      func() time.Time
 	errorTTL time.Duration
 }
@@ -89,7 +103,9 @@ func (t *Tracker) StartCancelable(op Operation, cancel func()) string {
 	op.Error = ""
 	op.errorExpiresAt = time.Time{}
 	op.ID = "activity-" + strconv.FormatUint(t.sequence.Add(1), 10)
+	op.updatedAt, op.phaseAt, op.phaseBytes = now, now, op.BytesDone
 	t.mu.Lock()
+	t.prune(now)
 	t.ops[op.ID] = op
 	if cancel != nil {
 		if t.cancels == nil {
@@ -129,7 +145,16 @@ func (t *Tracker) Update(id string, update func(*Operation)) {
 	if !ok || op.Error != "" {
 		return
 	}
+	before := op
 	update(&op)
+	now := t.now()
+	op.updatedAt = now
+	if op.Phase != before.Phase || op.BytesDone < before.BytesDone {
+		op.phaseAt, op.phaseBytes = now, op.BytesDone
+	}
+	if op.BytesDone > before.BytesDone {
+		op.note = ""
+	}
 	t.ops[id] = op
 }
 
@@ -138,9 +163,12 @@ func (t *Tracker) Finish(id string) {
 		return
 	}
 	t.mu.Lock()
+	defer t.mu.Unlock()
+	if op, ok := t.ops[id]; ok && op.Error == "" {
+		t.remember(op, nil)
+	}
 	delete(t.ops, id)
 	delete(t.cancels, id)
-	t.mu.Unlock()
 }
 
 func (t *Tracker) Fail(id string, err error) {
@@ -157,6 +185,7 @@ func (t *Tracker) Fail(id string, err error) {
 	op.Error = safeError(err.Error())
 	op.errorExpiresAt = t.now().Add(t.errorTTL)
 	t.ops[id] = op
+	t.remember(op, err)
 }
 
 func (t *Tracker) Snapshot(userID int64) []Operation {
@@ -167,14 +196,13 @@ func (t *Tracker) Snapshot(userID int64) []Operation {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
+	t.prune(now)
 	result := make([]Operation, 0, len(t.ops))
-	for id, op := range t.ops {
-		if op.Error != "" && !op.errorExpiresAt.After(now) {
-			delete(t.ops, id)
-			continue
-		}
+	for _, op := range t.ops {
 		if op.UserID == userID {
-			result = append(result, clone(op))
+			copied := clone(op)
+			measure(&copied, now)
+			result = append(result, copied)
 		}
 	}
 	sort.Slice(result, func(i, j int) bool {

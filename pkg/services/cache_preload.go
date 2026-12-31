@@ -148,6 +148,9 @@ func (a *apiService) HandleCancelPreload(w http.ResponseWriter, r *http.Request,
 func (a *apiService) preloadOneFile(ctx context.Context, logger *zap.Logger, userId int64, file models.File, activityID string) {
 	defer func() {
 		if activityID != "" {
+			if ctx.Err() != nil {
+				a.activity.Update(activityID, func(op *activity.Operation) { op.Detail = "cancelled" })
+			}
 			a.activity.Finish(activityID)
 		}
 	}()
