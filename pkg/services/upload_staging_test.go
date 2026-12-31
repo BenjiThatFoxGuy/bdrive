@@ -52,7 +52,7 @@ func TestUploadPartsByIDResumesStagedUploadAfterCacheRestart(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, parts, 1)
 	require.Equal(t, 1, parts[0].PartNo)
-	require.Equal(t, 0, parts[0].PartId, "staged data has no Telegram message yet")
+	require.Equal(t, stagedPartID(1), parts[0].PartId, "staged parts carry a positive placeholder id")
 	require.Equal(t, int64(len(body)), parts[0].Size)
 
 	entry, ok := restarted.OpenPinned(stageKey)

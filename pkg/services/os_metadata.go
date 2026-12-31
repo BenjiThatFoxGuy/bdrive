@@ -9,7 +9,6 @@ import (
 	"mime"
 	"net/http"
 	"path/filepath"
-	"sort"
 	"strconv"
 	"strings"
 
@@ -202,55 +201,61 @@ func (a *apiService) createInlineFile(ctx context.Context, fileIn *api.FileCreat
 	fileDB.Parts = nil
 
 	var content []byte
+	var stages []models.UploadStage
 
 	if fileIn.UploadId.Value != "" {
 		uploadId := fileIn.UploadId.Value
-
-		committed, cerr := a.committedUploadFile(ctx, userId, uploadId)
-		if cerr != nil {
-			return nil, &apiError{err: cerr}
-		}
-		if committed != nil {
-			logger.Info("inline_file.replay", zap.String("upload_id", uploadId), zap.String("file_id", committed.ID))
-			return mapper.ToFileOut(*committed), nil
-		}
-
-		stages, err := a.cachedUploadStages(ctx, userId, uploadId)
+		session, err := a.loadUploadSession(ctx, userId, uploadId)
 		if err != nil {
 			return nil, &apiError{err: err}
 		}
-		var uploads []models.Upload
-		if err := a.db.Where("upload_id = ? AND user_id = ?", uploadId, userId).Order("part_no").Find(&uploads).Error; err != nil {
-			return nil, &apiError{err: err}
-		}
-
-		if len(stages) > 0 {
-			sort.Slice(stages, func(i, j int) bool { return stages[i].PartNo < stages[j].PartNo })
-			var buf bytes.Buffer
-			for _, stage := range stages {
-				entry, ok := a.uploadStagingCache.OpenPinned(stage.StageKey)
-				if !ok {
-					return nil, &apiError{err: fmt.Errorf("staged part %d unavailable for inline file", stage.PartNo), code: 409}
-				}
-				if _, err := io.Copy(&buf, entry); err != nil {
-					_ = entry.Close()
-					return nil, &apiError{err: err}
-				}
-				_ = entry.Close()
+		if len(session.rows) == 0 {
+			// A retry after a lost response: the stored copy is the answer.
+			// Inline files have no Telegram payload to check.
+			var committed models.File
+			err := a.db.WithContext(ctx).Joins("JOIN teldrive.upload_commits c ON c.file_id = files.id").
+				Where("c.user_id = ? AND c.upload_id = ? AND files.status = 'active' AND files.name = ? AND files.size = ?",
+					userId, uploadId, fileIn.Name, fileIn.Size.Value).First(&committed).Error
+			if err == nil {
+				logger.Info("inline_file.replay", zap.String("upload_id", uploadId), zap.String("file_id", committed.ID))
+				return mapper.ToFileOut(committed), nil
 			}
-			content = buf.Bytes()
-		} else if len(uploads) > 0 {
+			if !errors.Is(err, gorm.ErrRecordNotFound) {
+				return nil, &apiError{err: err}
+			}
+		}
+		if len(session.rows) > 0 && len(session.stages) == 0 {
 			logger.Warn("inline_file.parts_already_on_telegram",
-				zap.String("name", fileIn.Name),
-				zap.Int("parts", len(uploads)))
+				zap.String("name", fileIn.Name), zap.Int("parts", len(session.rows)))
 			return nil, nil // fall through to normal path
+		}
+		total, err := session.plainSize()
+		if err != nil || total != fileIn.Size.Value {
+			return nil, &apiError{err: errors.New("upload session is incomplete for this file"), code: 409}
+		}
+		stages = session.stages
+		var buf bytes.Buffer
+		for _, stage := range stages {
+			entry, ok := a.uploadStagingCache.OpenPinned(stage.StageKey)
+			if !ok {
+				return nil, &apiError{err: fmt.Errorf("staged part %d unavailable for inline file", stage.PartNo), code: 409}
+			}
+			_, err := io.Copy(&buf, entry)
+			_ = entry.Close()
+			if err != nil {
+				return nil, &apiError{err: err}
+			}
+		}
+		content = buf.Bytes()
+		if int64(len(content)) != fileIn.Size.Value {
+			return nil, &apiError{err: errors.New("upload session is incomplete for this file"), code: 409}
 		}
 	} else if fileIn.Size.Value == 0 {
 		content = []byte{}
 	} else if len(fileIn.Parts) > 0 {
 		return nil, nil
 	} else {
-		content = []byte{}
+		return nil, &apiError{err: errors.New("no content was uploaded for this file"), code: 409}
 	}
 
 	var parentID *string
@@ -301,7 +306,7 @@ func (a *apiService) createInlineFile(ctx context.Context, fileIn *api.FileCreat
 			if err := tx.Where("upload_id = ? AND user_id = ?", uploadId, userId).Delete(&models.Upload{}).Error; err != nil {
 				return err
 			}
-			if err := tx.Where("upload_id = ? AND user_id = ?", uploadId, userId).Delete(&models.UploadStage{}).Error; err != nil {
+			if err := deleteStages(tx, userId, uploadId, stages); err != nil {
 				return err
 			}
 		}
@@ -312,12 +317,8 @@ func (a *apiService) createInlineFile(ctx context.Context, fileIn *api.FileCreat
 		return nil, &apiError{err: err}
 	}
 
-	// Clean up staging cache entries.
-	if fileIn.UploadId.Value != "" {
-		stages, _ := a.cachedUploadStages(ctx, userId, fileIn.UploadId.Value)
-		for _, stage := range stages {
-			a.uploadStagingCache.DeletePinned(stage.StageKey)
-		}
+	for _, stage := range stages {
+		a.uploadStagingCache.DeletePinned(stage.StageKey)
 	}
 
 	// Populate file cache for fast VFS reads.

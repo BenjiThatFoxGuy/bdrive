@@ -16,8 +16,10 @@ import (
 	"github.com/tgdrive/teldrive/internal/auth"
 	"github.com/tgdrive/teldrive/internal/cache"
 	"github.com/tgdrive/teldrive/internal/filecache"
+	"github.com/tgdrive/teldrive/internal/logging"
 	"github.com/tgdrive/teldrive/internal/tgstorage"
 	"github.com/tgdrive/teldrive/pkg/models"
+	"go.uber.org/zap"
 )
 
 const activityPollInterval = time.Second
@@ -34,8 +36,15 @@ func (a *apiService) ActivitySnapshot(ctx context.Context) (*api.ActivitySnapsho
 			operations = append(operations, toAPIActivityOperation(op))
 		}
 	}
+	recent := []api.ActivityOperation{}
+	for _, op := range a.activity.Recent(userID) {
+		recent = append(recent, toAPIActivityOperation(op))
+	}
 	return &api.ActivitySnapshot{
-		Operations: operations,
+		Operations:  operations,
+		Recent:      recent,
+		Pending:     a.pendingUploads(ctx, userID),
+		Connections: a.activityConnections(ctx, userID),
 		Cache: api.ActivityCacheStats{
 			Read:          cacheUsage(a.fileCache),
 			UploadStaging: cacheUsage(a.uploadStagingCache),
@@ -212,7 +221,99 @@ func toAPIActivityOperation(op activity.Operation) api.ActivityOperation {
 	if op.Error != "" {
 		result.Error = api.NewOptString(op.Error)
 	}
+	if op.PartsDone > 0 || op.Kind == "upload-commit" {
+		result.PartsDone = api.NewOptInt32(int32(op.PartsDone))
+	}
+	if op.IdleSeconds > 0 {
+		result.IdleSeconds = api.NewOptInt32(int32(op.IdleSeconds))
+	}
+	if op.BytesPerSecond > 0 {
+		result.BytesPerSecond = api.NewOptInt64(op.BytesPerSecond)
+	}
+	if op.Detail != "" {
+		result.Detail = api.NewOptString(op.Detail)
+	}
+	if !op.FinishedAt.IsZero() {
+		result.FinishedAt = api.NewOptDateTime(op.FinishedAt)
+	}
 	return result
+}
+
+// pendingUploads lists parts the server holds that no file uses yet.
+func (a *apiService) pendingUploads(ctx context.Context, userID int64) []api.ActivityPendingUpload {
+	result := []api.ActivityPendingUpload{}
+	if a.db == nil {
+		return result
+	}
+	var rows []struct {
+		UploadID string
+		Name     string
+		Parts    int32
+		Bytes    int64
+		Idle     int32
+	}
+	err := a.db.WithContext(ctx).Raw(`
+		SELECT upload_id, MIN(name) AS name, COUNT(DISTINCT part_no) AS parts, SUM(size) AS bytes,
+		       GREATEST(EXTRACT(EPOCH FROM (timezone('utc', now()) - MAX(created_at))), 0)::int AS idle
+		FROM (
+			-- A sent part stays staged until the file is saved: count it once.
+			SELECT DISTINCT ON (upload_id, part_no) upload_id, part_no, name, size, created_at FROM (
+				SELECT upload_id, part_no, name, size, created_at FROM teldrive.upload_staging WHERE user_id = @user
+				UNION ALL
+				SELECT upload_id, part_no, name, size, created_at FROM teldrive.uploads
+				WHERE user_id = @user AND upload_id NOT LIKE 'orphan:%' AND upload_id NOT LIKE 'transform:%'
+			) every ORDER BY upload_id, part_no, created_at DESC
+		) held
+		GROUP BY upload_id ORDER BY idle LIMIT 20`, map[string]any{"user": userID}).Scan(&rows).Error
+	if err != nil {
+		logging.FromContext(ctx).Warn("activity.pending_failed", zap.Error(err))
+		return result
+	}
+	for _, row := range rows {
+		if a.commits.busy(sessionKey(userID, row.UploadID)) {
+			continue
+		}
+		result = append(result, api.ActivityPendingUpload{
+			UploadId: row.UploadID, FileName: row.Name, Parts: row.Parts, Bytes: row.Bytes, IdleSeconds: row.Idle,
+		})
+	}
+	return result
+}
+
+func (a *apiService) activityConnections(ctx context.Context, userID int64) []api.ActivityConnection {
+	result := []api.ActivityConnection{}
+	for _, status := range a.clientPool.Status(userID) {
+		connection := api.ActivityConnection{
+			State: api.ActivityConnectionState(status.State),
+			InUse: int32(max(status.InUse, 0)), IdleSeconds: int32(status.IdleSeconds),
+		}
+		if status.BotID != "" {
+			connection.BotId = api.NewOptString(status.BotID)
+			if name := a.botName(ctx, userID, status.BotID); name != "" {
+				connection.BotUsername = api.NewOptString(name)
+			}
+		}
+		if status.Error != "" {
+			connection.Error = api.NewOptString(activity.SafeError(status.Error))
+		}
+		result = append(result, connection)
+	}
+	return result
+}
+
+func (a *apiService) botName(ctx context.Context, userID int64, botID string) string {
+	id, err := strconv.ParseInt(botID, 10, 64)
+	if err != nil || a.db == nil {
+		return ""
+	}
+	if name, ok := a.botNames.Load(id); ok {
+		return name.(string)
+	}
+	name := knownBotUsername(ctx, tgstorage.NewPeerStorage(a.db, cache.KeyPeer(userID)), id)
+	if name != "" {
+		a.botNames.Store(id, name)
+	}
+	return name
 }
 
 func cacheUsage(cache *filecache.Cache) api.ActivityCacheUsage {

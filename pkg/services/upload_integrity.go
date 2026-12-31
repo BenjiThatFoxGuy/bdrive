@@ -7,7 +7,6 @@ import (
 	"time"
 
 	"github.com/tgdrive/teldrive/internal/api"
-	"github.com/tgdrive/teldrive/internal/auth"
 	"github.com/tgdrive/teldrive/internal/cache"
 	"github.com/tgdrive/teldrive/internal/crypt"
 	"github.com/tgdrive/teldrive/internal/logging"
@@ -79,20 +78,11 @@ func (a *apiService) lookupPayloadParts(ctx context.Context, file *models.File) 
 	if a.cnf == nil || a.channelManager == nil || a.botSelector == nil {
 		return nil, errors.New("payload checker is unavailable")
 	}
-	var session string
-	if claims := auth.GetJWTUser(ctx); claims != nil {
-		session = claims.TgSession
-	}
-	client, token, _, err := ResolveUserClient(ctx, a.db, a.cache, &a.cnf.TG,
-		a.channelManager, a.botSelector, file.UserId, session)
-	if err != nil {
-		return nil, err
-	}
 	var parts []types.Part
-	err = tgc.RunWithAuth(ctx, client, token, func(ctx context.Context) error {
+	err := a.withTelegram(ctx, file.UserId, tgc.BotOpStream, func(ctx context.Context, candidate telegramClientCandidate) error {
 		var err error
 		// Never trust the normal hour-long stream cache for an existence check.
-		parts, err = getParts(ctx, client, cache.NewNoopCache(), file)
+		parts, err = getParts(ctx, candidate.client, cache.NewNoopCache(), file)
 		return err
 	})
 	return parts, err

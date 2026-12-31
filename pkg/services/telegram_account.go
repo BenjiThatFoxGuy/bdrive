@@ -3,6 +3,7 @@ package services
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
@@ -10,6 +11,7 @@ import (
 	"time"
 
 	"github.com/gotd/td/telegram"
+	"github.com/tgdrive/teldrive/internal/auth"
 	"github.com/tgdrive/teldrive/internal/logging"
 	"github.com/tgdrive/teldrive/internal/tgc"
 	"github.com/tgdrive/teldrive/pkg/models"
@@ -22,15 +24,14 @@ type telegramClientCandidate struct {
 	token  string
 	index  int
 	botID  string
-	pooled bool // true when the client came from the long-lived pool
 }
 
 // accountModeCache holds the parsed TelegramAccountConfig with a short TTL so
 // every Telegram operation doesn't round-trip to the database.
 type accountModeCache struct {
-	mu       sync.RWMutex
-	config   models.TelegramAccountConfig
-	loaded   bool
+	mu        sync.RWMutex
+	config    models.TelegramAccountConfig
+	loaded    bool
 	fetchedAt time.Time
 }
 
@@ -100,7 +101,7 @@ func (a *apiService) telegramAccountMode(ctx context.Context, write bool) (model
 	return config.ReadMode, nil
 }
 
-func (a *apiService) telegramClientCandidates(ctx context.Context, userID int64, op tgc.BotOp, middlewares ...telegram.Middleware) ([]telegramClientCandidate, error) {
+func (a *apiService) telegramClientCandidates(ctx context.Context, userID int64, op tgc.BotOp) ([]telegramClientCandidate, error) {
 	logger := logging.FromContext(ctx)
 	mode, err := a.telegramAccountMode(ctx, op == tgc.BotOpUpload)
 	if err != nil {
@@ -122,118 +123,106 @@ func (a *apiService) telegramClientCandidates(ctx context.Context, userID int64,
 	}
 
 	candidates := make([]telegramClientCandidate, 0, 2)
+	var userErr error
 	if useUserFirst {
-		if a.clientPool != nil {
-			client, clientErr := a.clientPool.GetClient(ctx, userID, "")
-			if clientErr == nil {
-				candidates = append(candidates, telegramClientCandidate{
-					client: client, botID: strconv.FormatInt(userID, 10), pooled: true,
-				})
-			} else if mode == models.TelegramAccountUserOnly {
-				return nil, clientErr
-			} else {
-				logger.Warn("telegram.user_session_failed", zap.Int64("user_id", userID),
-					zap.String("op", string(op)), zap.Error(clientErr))
-			}
+		session := ""
+		if jwt := auth.GetJWTUser(ctx); jwt != nil && auth.GetUser(ctx) == userID {
+			session = jwt.TgSession
+		}
+		client, clientErr := a.clientPool.GetClient(ctx, userID, "", session)
+		if clientErr == nil {
+			candidates = append(candidates, telegramClientCandidate{
+				client: client, botID: strconv.FormatInt(userID, 10),
+			})
 		} else {
-			// Fallback: ephemeral client when pool is unavailable
-			var session models.Session
-			if err := a.db.WithContext(ctx).Where("user_id = ?", userID).First(&session).Error; err == nil {
-				client, clientErr := tgc.AuthClient(ctx, &a.cnf.TG, session.Session, middlewares...)
-				if clientErr == nil {
-					candidates = append(candidates, telegramClientCandidate{
-						client: client, botID: strconv.FormatInt(userID, 10),
-					})
-				} else if mode == models.TelegramAccountUserOnly {
-					return nil, clientErr
-				} else {
-					logger.Warn("telegram.user_session_failed", zap.Int64("user_id", userID),
-						zap.String("op", string(op)), zap.Error(clientErr))
-				}
-			} else if mode == models.TelegramAccountUserOnly {
-				return nil, err
-			} else {
-				logger.Warn("telegram.user_session_lookup_failed", zap.Int64("user_id", userID),
-					zap.String("op", string(op)), zap.Error(err))
+			userErr = clientErr
+			if mode == models.TelegramAccountUserOnly {
+				return nil, clientErr
 			}
+			logger.Warn("telegram.user_session_failed", zap.Int64("user_id", userID),
+				zap.String("op", string(op)), zap.Error(clientErr))
 		}
 	}
 
 	if useBots {
-		token, index, selectErr := a.botSelector.Next(ctx, op, userID, tokens)
-		if selectErr == nil {
-			if a.clientPool != nil {
-				client, clientErr := a.clientPool.GetClient(ctx, userID, token)
-				if clientErr == nil {
-					botID := strings.Split(token, ":")[0]
-					candidates = append(candidates, telegramClientCandidate{
-						client: client, token: token, index: index, botID: botID, pooled: true,
-					})
-				} else if len(candidates) == 0 {
-					return nil, clientErr
-				} else {
-					logger.Warn("telegram.bot_client_failed", zap.String("bot_id", strings.Split(token, ":")[0]),
-						zap.String("op", string(op)), zap.Error(clientErr))
-				}
-			} else {
-				// Fallback: ephemeral client when pool is unavailable
-				client, clientErr := tgc.BotClient(ctx, a.db, a.cache, &a.cnf.TG, token, middlewares...)
-				if clientErr == nil {
-					botID := strings.Split(token, ":")[0]
-					candidates = append(candidates, telegramClientCandidate{
-						client: client, token: token, index: index, botID: botID,
-					})
-				} else if len(candidates) == 0 {
-					return nil, clientErr
-				} else {
-					logger.Warn("telegram.bot_client_failed", zap.String("bot_id", strings.Split(token, ":")[0]),
-						zap.String("op", string(op)), zap.Error(clientErr))
-				}
+		var botErr error
+		// Try each bot in turn until one connects: a single broken bot must not
+		// fail the request.
+		for range len(tokens) {
+			token, index, selectErr := a.botSelector.Next(ctx, op, userID, tokens)
+			if selectErr != nil {
+				botErr = selectErr
+				break
 			}
-		} else if len(candidates) == 0 {
-			return nil, selectErr
-		} else {
-			logger.Warn("telegram.bot_select_failed", zap.String("op", string(op)), zap.Error(selectErr))
+			client, clientErr := a.clientPool.GetClient(ctx, userID, token)
+			if clientErr == nil {
+				botID, _, _ := strings.Cut(token, ":")
+				candidates = append(candidates, telegramClientCandidate{
+					client: client, token: token, index: index, botID: botID,
+				})
+				botErr = nil
+				break
+			}
+			botErr = clientErr
+			logger.Warn("telegram.bot_client_failed", zap.String("bot_id", strings.Split(token, ":")[0]),
+				zap.String("op", string(op)), zap.Error(clientErr))
+			if ctx.Err() != nil || len(candidates) > 0 {
+				break
+			}
+		}
+		if botErr != nil && len(candidates) == 0 {
+			return nil, botErr
 		}
 	}
 	if len(candidates) == 0 {
+		if userErr != nil {
+			return nil, fmt.Errorf("no usable Telegram account for %s: %w", op, userErr)
+		}
 		return nil, fmt.Errorf("no usable Telegram account for %s", op)
 	}
 	return candidates, nil
 }
 
-// runWithCandidate runs the function on a candidate. For pooled clients (already
-// connected and authenticated) it calls the function directly. For ephemeral clients
-// it wraps in RunWithAuth to handle the connect/auth/teardown lifecycle.
-func runWithCandidate(ctx context.Context, candidate telegramClientCandidate, f func(context.Context) error) error {
-	if candidate.pooled {
-		return f(ctx)
-	}
-	return tgc.RunWithAuth(ctx, candidate.client, candidate.token, f)
+// runWithCandidate runs the function on a pooled, already connected client and
+// drops the connection if Telegram rejects its credentials.
+func (a *apiService) runWithCandidate(ctx context.Context, candidate telegramClientCandidate, f func(context.Context) error) error {
+	err := f(ctx)
+	a.clientPool.ReportError(candidate.client, err)
+	return err
 }
 
-// runTelegramWithAuthFallback runs the operation on the first candidate that works.
-// Pooled clients are already connected and authenticated, so the operation is called
-// directly. Ephemeral clients still go through RunWithAuth. Falls back to the next
-// candidate only when the error happens before the operation starts (auth failure).
-func runTelegramWithAuthFallback(ctx context.Context, candidates []telegramClientCandidate, operation func(context.Context, telegramClientCandidate) error) error {
+// inputConsumed marks a failure after the operation read input that cannot be
+// read again, so no other account may repeat it.
+type inputConsumed struct{ error }
+
+func (e inputConsumed) Unwrap() error { return e.error }
+
+// runTelegramWithAuthFallback runs the operation on each candidate in turn,
+// moving on only when Telegram rejected the account. An operation that reads a
+// one-shot stream must return inputConsumed once it has read any of it.
+func (a *apiService) runTelegramWithAuthFallback(ctx context.Context, candidates []telegramClientCandidate, operation func(context.Context, telegramClientCandidate) error) error {
 	var err error
 	for _, candidate := range candidates {
-		if candidate.pooled {
-			err = operation(ctx, candidate)
-			if err == nil {
-				return nil
-			}
-			return err
-		}
-		callbackStarted := false
-		err = tgc.RunWithAuth(ctx, candidate.client, candidate.token, func(ctx context.Context) error {
-			callbackStarted = true
+		err = a.runWithCandidate(ctx, candidate, func(ctx context.Context) error {
 			return operation(ctx, candidate)
 		})
-		if err == nil || callbackStarted {
+		var spent inputConsumed
+		if err == nil || !tgc.IsAuthError(err) || errors.As(err, &spent) {
 			return err
 		}
 	}
 	return err
+}
+
+// withTelegram runs a read operation on whichever account the instance is
+// configured to use. It is the shared entry point for work that is not a
+// stream or an upload.
+func (a *apiService) withTelegram(ctx context.Context, userID int64, op tgc.BotOp, operation func(context.Context, telegramClientCandidate) error) error {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	candidates, err := a.telegramClientCandidates(ctx, userID, op)
+	if err != nil {
+		return err
+	}
+	return a.runTelegramWithAuthFallback(ctx, candidates, operation)
 }

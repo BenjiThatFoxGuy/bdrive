@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/go-faster/errors"
@@ -47,6 +48,8 @@ type apiService struct {
 	// lookupFileParts overrides only the Telegram transport for payload checks.
 	// nil uses the uncached production lookup.
 	lookupFileParts func(context.Context, *models.File) ([]types.Part, error)
+	// Optional transport seam for full, uncached recovery reads.
+	repairHash func(context.Context, *models.File) (string, error)
 	// zipSlots caps how many archives stream at once. nil when the limit is
 	// disabled.
 	zipSlots chan struct{}
@@ -54,6 +57,10 @@ type apiService struct {
 	// file does not go back to Telegram. Nil when disabled.
 	fileCache *filecache.Cache
 	activity  *activity.Tracker
+	commits   commitJobs
+	botNames  sync.Map // map[int64]string
+	// materializeParts replaces the Telegram transport for staged parts in tests.
+	materializeParts func(context.Context, int64, string, string, []models.Upload) ([]models.Upload, error)
 	// uploadStagingCache holds incoming unencrypted parts until dedup or
 	// materialization is decided. Unlike fileCache, it is always enabled.
 	uploadStagingCache *filecache.Cache
@@ -65,12 +72,12 @@ type apiService struct {
 }
 
 func (a *apiService) newMiddlewares(ctx context.Context, retries int) []telegram.Middleware {
-	return tgc.NewMiddleware(&a.cnf.TG,
+	return append(tgc.NewMiddleware(&a.cnf.TG,
 		tgc.WithFloodWait(),
 		tgc.WithRecovery(ctx),
 		tgc.WithRetry(retries),
 		tgc.WithRateLimit(),
-	)
+	), tgc.ActivityNotes())
 }
 
 func (a *apiService) VersionVersion(ctx context.Context) (*api.ApiVersion, error) {
@@ -212,7 +219,7 @@ func (a *apiService) NewError(ctx context.Context, err error) *api.ErrorStatusCo
 			message = apiError.Error()
 		}
 		logger := logging.Component("API")
-		if code == http.StatusConflict {
+		if code == http.StatusConflict || errors.Is(apiError.err, errCommitRunning) {
 			// 409 is a control signal for retrying clients, not a server
 			// failure. Logging every retry at error level buried the real
 			// errors in a flood of duplicate lines.

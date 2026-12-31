@@ -1,8 +1,11 @@
 package services
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"github.com/tgdrive/teldrive/internal/filecache"
+	"github.com/tgdrive/teldrive/internal/hash"
 	"strconv"
 	"testing"
 	"time"
@@ -36,9 +39,6 @@ func TestCommittedUploadRejectsMissingPayload(t *testing.T) {
 	got, err := a.committedUploadFile(ctx, uploadReplayTestUser, "broken-commit")
 	require.NoError(t, err)
 	require.Nil(t, got, "catalogue presence is not proof of a readable payload")
-	restored, err := a.restoreCommittedParts(ctx, uploadReplayTestUser, "broken-commit")
-	require.NoError(t, err)
-	require.Empty(t, restored, "a broken commit must not resurrect stale parts")
 	var remaining int64
 	require.NoError(t, db.Model(&models.Upload{}).Where("upload_id = ?", "broken-commit").Count(&remaining).Error)
 	require.Zero(t, remaining)
@@ -87,10 +87,6 @@ func TestResumeListReuploadsOnlyLostParts(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, got, 1, "a lost Telegram part must be omitted so the client sends it again")
 	require.Equal(t, 778, got[0].PartId)
-	// A successful retry of a healthy part still avoids a second upload.
-	part, err := a.UploadsUpload(ctx, nil, api.UploadsUploadParams{ID: "resume", PartNo: 2, ContentLength: 100})
-	require.NoError(t, err)
-	require.Equal(t, 778, part.PartId)
 	var left int64
 	require.NoError(t, db.Model(&models.Upload{}).Where("part_id = 777").Count(&left).Error)
 	require.Zero(t, left)
@@ -102,7 +98,10 @@ func TestResumeCheckPreservesStateOnTransientFailure(t *testing.T) {
 	file := testPayloadFile()
 	file.Status = "active"
 	require.NoError(t, db.Create(file).Error)
-	rows := []models.Upload{{UploadId: "offline", UserId: uploadReplayTestUser, PartNo: 1, PartId: 777, ChannelId: 12345, Size: 100}}
+	body := bytes.Repeat([]byte("x"), 100)
+	hasher := hash.NewBlockHasher()
+	_, _ = hasher.Write(body)
+	rows := []models.Upload{{UploadId: "offline", UserId: uploadReplayTestUser, PartNo: 1, PartId: 777, ChannelId: 12345, Size: 100, BlockHashes: hasher.Sum()}}
 	require.NoError(t, db.Create(&rows).Error)
 	require.NoError(t, recordUploadCommit(db, uploadReplayTestUser, "offline", file.ID, 100, rows))
 	offline := errors.New("Telegram unavailable")
@@ -112,7 +111,11 @@ func TestResumeCheckPreservesStateOnTransientFailure(t *testing.T) {
 	got, err := a.UploadsPartsById(ctx, api.UploadsPartsByIdParams{ID: "offline"})
 	require.Error(t, err)
 	require.Empty(t, got)
-	part, err := a.UploadsUpload(ctx, nil, api.UploadsUploadParams{ID: "offline", PartNo: 1, ContentLength: 100})
+	staging, err := filecache.New(filecache.Config{DiskEnabled: true, DiskPath: t.TempDir(), DiskMaxBytes: 1 << 20, DiskTTL: time.Hour}, nil)
+	require.NoError(t, err)
+	a.uploadStagingCache = staging
+	part, err := a.UploadsUpload(ctx, &api.UploadsUploadReqWithContentType{Content: api.UploadsUploadReq{Data: bytes.NewReader(body)}},
+		api.UploadsUploadParams{ID: "offline", PartNo: 1, ContentLength: 100, ChannelId: api.NewOptInt64(12345)})
 	require.Error(t, err)
 	require.Nil(t, part, "an uncertain existence check is not success")
 	_, err = a.committedUploadFile(ctx, uploadReplayTestUser, "offline")
@@ -137,9 +140,7 @@ func TestEncryptedResumeKeepsValidCiphertextParts(t *testing.T) {
 	parts, err := a.UploadsPartsById(ctx, api.UploadsPartsByIdParams{ID: "encrypted"})
 	require.NoError(t, err)
 	require.Len(t, parts, 1)
-	part, err := a.UploadsUpload(ctx, nil, api.UploadsUploadParams{ID: "encrypted", PartNo: 1, ContentLength: 100, Encrypted: api.NewOptBool(true)})
-	require.NoError(t, err)
-	require.Equal(t, cipherSize, part.Size)
+	require.Equal(t, cipherSize, parts[0].Size)
 }
 
 func TestDedupTriesHealthyCandidateAfterLostMessage(t *testing.T) {

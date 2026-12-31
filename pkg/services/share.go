@@ -265,6 +265,7 @@ func (a *apiService) SharesListFiles(ctx context.Context, params api.SharesListF
 	}
 
 }
+
 // shareCacheTTL bounds how long a share lookup is cached. ExpiresAt is always
 // re-checked against the current time in validFileShare, so a cached share
 // stops working the moment its expiry passes.

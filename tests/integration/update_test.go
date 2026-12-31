@@ -16,9 +16,9 @@ func TestFileUpdateEdgeCases(t *testing.T) {
 	ctx, _ := getAuthenticatedContext(t, service)
 
 	// 1. Setup File
-	file, err := service.FilesCreate(ctx, &api.File{
+	file, err := service.FilesCreate(ctx, &api.FileCreate{
 		Name:      "update_test.txt",
-		Type:      api.FileTypeFile,
+		Type:      api.FileCreateTypeFile,
 		Size:      api.NewOptInt64(100),
 		MimeType:  api.NewOptString("text/plain"),
 		Path:      api.NewOptString("/"),
@@ -37,9 +37,9 @@ func TestFileUpdateEdgeCases(t *testing.T) {
 
 	// 3. Update with existing name (Collision)
 	// Create another file
-	file2, err := service.FilesCreate(ctx, &api.File{
+	file2, err := service.FilesCreate(ctx, &api.FileCreate{
 		Name:      "collision.txt",
-		Type:      api.FileTypeFile,
+		Type:      api.FileCreateTypeFile,
 		Size:      api.NewOptInt64(100),
 		MimeType:  api.NewOptString("text/plain"),
 		Path:      api.NewOptString("/"),

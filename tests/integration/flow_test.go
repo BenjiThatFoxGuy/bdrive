@@ -44,9 +44,9 @@ func TestWholeFileFlow(t *testing.T) {
 
 	// 3. Create Folder
 	folderName := "Documents"
-	folder, err := service.FilesCreate(ctx, &api.File{
+	folder, err := service.FilesCreate(ctx, &api.FileCreate{
 		Name: folderName,
-		Type: api.FileTypeFolder,
+		Type: api.FileCreateTypeFolder,
 		Path: api.NewOptString("/"),
 	})
 	require.NoError(t, err)
@@ -67,9 +67,9 @@ func TestWholeFileFlow(t *testing.T) {
 	}).Error
 	require.NoError(t, err)
 
-	file, err := service.FilesCreate(ctx, &api.File{
+	file, err := service.FilesCreate(ctx, &api.FileCreate{
 		Name:      fileName,
-		Type:      api.FileTypeFile,
+		Type:      api.FileCreateTypeFile,
 		Size:      api.NewOptInt64(fileSize),
 		MimeType:  api.NewOptString("text/plain"),
 		ParentId:  api.NewOptString(folder.ID.Value),

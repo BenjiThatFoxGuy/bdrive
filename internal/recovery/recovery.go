@@ -13,10 +13,10 @@ import (
 
 type recovery struct {
 	ctx     context.Context
-	backoff backoff.BackOff
+	backoff func() backoff.BackOff
 }
 
-func New(ctx context.Context, backoff backoff.BackOff) telegram.Middleware {
+func New(ctx context.Context, backoff func() backoff.BackOff) telegram.Middleware {
 	return &recovery{
 		ctx:     ctx,
 		backoff: backoff,
@@ -25,9 +25,11 @@ func New(ctx context.Context, backoff backoff.BackOff) telegram.Middleware {
 
 func (r *recovery) Handle(next tg.Invoker) telegram.InvokeFunc {
 	return func(ctx context.Context, input bin.Encoder, output bin.Decoder) error {
+		// One backoff per call: a shared one is reset by every concurrent call,
+		// so a dead request could retry forever.
 		return backoff.RetryNotify(func() error {
 			if err := next.Invoke(ctx, input, output); err != nil {
-				if r.shouldRecover(err) {
+				if ctx.Err() == nil && r.shouldRecover(err) {
 					return errors.Wrap(err, "recover")
 				}
 
@@ -35,10 +37,9 @@ func (r *recovery) Handle(next tg.Invoker) telegram.InvokeFunc {
 			}
 
 			return nil
-		}, r.backoff, nil)
+		}, backoff.WithContext(r.backoff(), ctx), nil)
 	}
 }
-
 func (r *recovery) shouldRecover(err error) bool {
 	select {
 	case <-r.ctx.Done():

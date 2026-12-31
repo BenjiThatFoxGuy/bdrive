@@ -225,9 +225,7 @@ func runApplication(ctx context.Context, conf *config.ServerCmdConfig) {
 	// Start cron jobs in background if enabled
 	if conf.CronJobs.Enable {
 		go func() {
-			finSvc := services.NewFinalizationService(db, cacher, conf, uploadStagingCache,
-				tgc.NewChannelManager(db, cacher, &conf.TG), botSelector)
-			if err := cron.StartCronJobs(bgCtx, db, conf, finSvc); err != nil {
+			if err := cron.StartCronJobs(bgCtx, db, conf); err != nil {
 				lg.Error("cron.init.failed", zap.Error(err))
 				initErrCh <- fmt.Errorf("cron scheduler failed: %w", err)
 				return
@@ -316,14 +314,6 @@ func buildFileCache(cnf *config.ServerCmdConfig, lg *zap.Logger) *filecache.Cach
 // uploads and decide deduplication before any Telegram parts are written.
 func buildUploadStagingCache(cnf *config.ServerCmdConfig, lg *zap.Logger) (*filecache.Cache, error) {
 	cfg := cnf.Files.Cache
-	memoryMB := cfg.MemoryMaxMB
-	if memoryMB <= 0 {
-		memoryMB = 256
-	}
-	memoryFileMB := cfg.MemoryMaxFileMB
-	if memoryFileMB <= 0 {
-		memoryFileMB = 64
-	}
 	diskMB := cfg.DiskMaxMB
 	if diskMB <= 0 {
 		diskMB = 20480
@@ -337,8 +327,6 @@ func buildUploadStagingCache(cnf *config.ServerCmdConfig, lg *zap.Logger) (*file
 		ttl = 7 * 24 * time.Hour
 	}
 	fc := filecache.Config{
-		MemoryEnabled: true, MemoryMaxBytes: memoryMB * 1024 * 1024,
-		MemoryMaxFileByte: memoryFileMB * 1024 * 1024, MemoryTTL: ttl,
 		DiskEnabled: true, DiskPath: filepath.Join(diskPath, "upload-staging"),
 		DiskMaxBytes: diskMB * 1024 * 1024, DiskTTL: ttl,
 	}
@@ -348,7 +336,6 @@ func buildUploadStagingCache(cnf *config.ServerCmdConfig, lg *zap.Logger) (*file
 	}
 	stats := c.Stats()
 	lg.Info("upload_staging.started",
-		zap.Int64("memory_budget_mb", memoryMB),
 		zap.Int64("disk_budget_mb", diskMB),
 		zap.String("disk_path", fc.DiskPath),
 		zap.Int("disk_entries_restored", stats.Disk.Entries),
@@ -360,6 +347,7 @@ func buildUploadStagingCache(cnf *config.ServerCmdConfig, lg *zap.Logger) (*file
 func setupServer(cfg *config.ServerCmdConfig, db *gorm.DB, cache cache.Cacher, lg *zap.Logger, botSelector tgc.BotSelector, eventBroadcaster events.EventBroadcaster, fileCache *filecache.Cache, uploadStagingCache *filecache.Cache) (*http.Server, services.ShortlinkResolver) {
 
 	apiSrv := services.NewApiService(db, cfg, cache, botSelector, eventBroadcaster, fileCache, uploadStagingCache)
+	go apiSrv.ResumeAcceptedUploads(context.Background())
 
 	srv, err := api.NewServer(apiSrv, auth.NewSecurityHandler(db, cache, &cfg.JWT), api.WithErrorHandler(auth.HTTPErrorHandler))
 

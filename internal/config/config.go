@@ -180,6 +180,7 @@ type JWTConfig struct {
 	Secret       string        `validate:"required" default:"" description:"JWT signing secret key"`
 	SessionTime  time.Duration `default:"30d" description:"JWT token validity duration"`
 	AllowedUsers []string      `default:"" description:"List of allowed usernames"`
+	AdminUsers   []string      `default:"" description:"Usernames that may change instance-wide settings; empty means the first user who signed up"`
 }
 
 type DBPool struct {
@@ -214,6 +215,8 @@ type TGUpload struct {
 	Threads                 int           `default:"8" description:"Number of upload threads"`
 	MaxRetries              int           `default:"10" description:"Maximum upload retry attempts"`
 	Retention               time.Duration `default:"7d" description:"Upload retention period"`
+	CommitWait              time.Duration `default:"80s" description:"How long a file create waits for staged parts to reach Telegram before asking the client to retry; the work continues either way"`
+	CommitParallel          int           `default:"4" description:"Staged parts sent to Telegram at once during a commit"`
 	FinalizationInterval    time.Duration `default:"30s" description:"Background finalization worker poll interval"`
 	FinalizationMaxAttempts int           `default:"20" description:"Max materialization retry attempts before permanent failure"`
 	FinalizationBackoffCap  time.Duration `default:"6h" description:"Max delay between finalization retries"`
