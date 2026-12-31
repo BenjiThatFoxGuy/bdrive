@@ -92,6 +92,7 @@ func TestCatalogueScanDoesNotMistakeOutageOrInlineForLoss(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, p.Items, 1)
 	require.False(t, p.Items[0].CanRepair)
+	require.True(t, p.Items[0].Unavailable)
 	_, err = f.a.repairCatalogue(f.ctx, user, file.ID.Value, p.Items[0].Version)
 	require.Error(t, err)
 	require.NoError(t, f.db.Exec(`INSERT INTO teldrive.file_metadata (file_id,key,value) VALUES (?, 'inline_content', 'bytes')`, file.ID.Value).Error)

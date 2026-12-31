@@ -26,11 +26,12 @@ type catalogueRow struct {
 	Pending     bool
 }
 type catalogueIssue struct {
-	ID        string `json:"id"`
-	Name      string `json:"name"`
-	Version   string `json:"version"`
-	Reason    string `json:"reason"`
-	CanRepair bool   `json:"canRepair"`
+	ID          string `json:"id"`
+	Name        string `json:"name"`
+	Version     string `json:"version"`
+	Reason      string `json:"reason"`
+	CanRepair   bool   `json:"canRepair"`
+	Unavailable bool   `json:"unavailable,omitempty"`
 }
 type cataloguePage struct {
 	Items   []catalogueIssue `json:"items"`
@@ -68,6 +69,7 @@ func (a *apiService) catalogueIssue(ctx context.Context, r catalogueRow, deep bo
 			return nil
 		}
 		if !errors.Is(err, models.ErrInvalidFile) {
+			issue.Unavailable = true
 			issue.Reason = "Telegram check unavailable. Try again later."
 			issue.CanRepair = false
 			return issue
