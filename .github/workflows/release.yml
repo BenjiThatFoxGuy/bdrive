@@ -13,8 +13,9 @@ on:
     types: [ui-published, docs-published]
 
 concurrency:
-  group: release
-  cancel-in-progress: true
+  # One queue per ref, so a branch push cannot cancel a tag's release.
+  group: release-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
 
 permissions: write-all
 
@@ -43,6 +44,50 @@ jobs:
             echo "is_release=false" >> "$GITHUB_OUTPUT"
             echo 'targets=[{"goos":"linux","goarch":"amd64"},{"goos":"linux","goarch":"arm64"}]' >> "$GITHUB_OUTPUT"
           fi
+
+  test:
+    name: Tests
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: groonga/pgroonga:latest-alpine-17
+        env:
+          POSTGRES_PASSWORD: test
+          POSTGRES_DB: teldrive
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: stable
+
+      - name: Install Task
+        uses: arduino/setup-task@v2
+        with:
+          version: 3.x
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Generate code and UI assets
+        run: |
+          task gen
+          task ui
+
+      - name: Vet
+        run: go vet ./...
+
+      - name: Run tests
+        env:
+          TELDRIVE_DB_DATASOURCE: host=127.0.0.1 port=5432 user=postgres password=test dbname=teldrive sslmode=disable
+        run: go test $(go list ./... | grep -v '/tests/') -count=1 -short -p 1
 
   cross-compile:
     name: Cross-compile (${{ matrix.target.goos }}/${{ matrix.target.goarch }})
@@ -109,7 +154,7 @@ jobs:
 
   build-and-push:
     name: Build and push image
-    needs: cross-compile
+    needs: [cross-compile, test]
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -187,7 +232,7 @@ jobs:
   release:
     name: Create GitHub release
     if: needs.setup.outputs.is_release == 'true'
-    needs: [setup, cross-compile]
+    needs: [setup, cross-compile, test]
     runs-on: ubuntu-latest
     steps:
       - name: Checkout

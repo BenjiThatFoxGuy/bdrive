@@ -16,14 +16,29 @@ jobs:
   pr-check:
     name: PR Build & Tests
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        # The migrations need the pgroonga extension.
+        image: groonga/pgroonga:latest-alpine-17
+        env:
+          POSTGRES_PASSWORD: test
+          POSTGRES_DB: teldrive
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 30
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
       - name: Setup Go
-        uses: actions/setup-go@v4
+        uses: actions/setup-go@v5
         with:
           go-version: '1.26'
+          cache: false
 
       - name: Cache Go modules
         uses: actions/cache@v4
@@ -53,8 +68,14 @@ jobs:
       - name: Build project
         run: go build ./...
 
-      - name: Run tests (short)
-        run: go test $(go list ./... | grep -v '/tests/') -v -count=1 -short
+      - name: Vet
+        run: go vet ./...
+
+      # -p 1: the database tests share one database and rebuild its schema.
+      - name: Run tests
+        env:
+          TELDRIVE_DB_DATASOURCE: host=127.0.0.1 port=5432 user=postgres password=test dbname=teldrive sslmode=disable
+        run: go test $(go list ./... | grep -v '/tests/') -v -count=1 -short -p 1
 
   cross-compile:
     name: Cross-compile (${{ matrix.goarch }})
@@ -69,9 +90,10 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Setup Go
-        uses: actions/setup-go@v4
+        uses: actions/setup-go@v5
         with:
           go-version: '1.26'
+          cache: false
 
       - name: Cache Go modules
         uses: actions/cache@v4
