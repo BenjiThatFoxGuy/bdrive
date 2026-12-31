@@ -348,6 +348,7 @@ func setupServer(cfg *config.ServerCmdConfig, db *gorm.DB, cache cache.Cacher, l
 
 	apiSrv := services.NewApiService(db, cfg, cache, botSelector, eventBroadcaster, fileCache, uploadStagingCache)
 	go apiSrv.ResumeAcceptedUploads(context.Background())
+	go apiSrv.RunBotInbox(context.Background())
 
 	srv, err := api.NewServer(apiSrv, auth.NewSecurityHandler(db, cache, &cfg.JWT), api.WithErrorHandler(auth.HTTPErrorHandler))
 

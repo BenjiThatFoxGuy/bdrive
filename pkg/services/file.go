@@ -471,6 +471,8 @@ func (a *apiService) filesCreate(ctx context.Context, fileIn *api.FileCreate) (*
 		// nil result means fall through to normal path (parts already on Telegram).
 	}
 
+	intake := intakeFrom(ctx)
+
 	switch fileIn.Type {
 	case api.FileCreateTypeFolder:
 		fileDB.MimeType = "drive/folder"
@@ -590,6 +592,13 @@ func (a *apiService) filesCreate(ctx context.Context, fileIn *api.FileCreate) (*
 			treeHash := hash.SumToHex(hash.ComputeTreeHash([]byte{}))
 			fileDB.Hash = &treeHash
 
+		case intake != nil:
+			// The bot inbox hashes the document itself, before posting it when a
+			// duplicate is possible and afterwards otherwise.
+			if intake.hash != "" {
+				fileDB.Hash = &intake.hash
+			}
+
 		case uploadId == "" && len(parts) > 0 && !fileIn.Encrypted.Value:
 			// Backwards-compatible dedup: an older client committed the file by
 			// supplying parts directly, with no upload session to read block hashes
@@ -680,8 +689,10 @@ func (a *apiService) filesCreate(ctx context.Context, fileIn *api.FileCreate) (*
 				return errors.New("duplicate changed during commit; retry the upload")
 			}
 		}
-		if _, recovery := ctx.Value(recoveryKey{}).(recoveryTarget); recovery {
-			// Recovery may only INSERT, never take the normal overwrite path.
+		_, recovery := ctx.Value(recoveryKey{}).(recoveryTarget)
+		if recovery || (intake != nil && !intake.replace) {
+			// Recovery and the bot inbox may only INSERT, never take the normal
+			// overwrite path.
 			if err := tx.Create(&fileDB).Error; err != nil {
 				return err
 			}

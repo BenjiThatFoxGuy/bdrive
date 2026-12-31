@@ -141,6 +141,17 @@ func BotClient(ctx context.Context, db *gorm.DB, cache cache.Cacher, config *con
 	return newClient(ctx, config, nil, storage, middlewares...)
 }
 
+// BotListenerClient is BotClient for the one connection that receives a bot's
+// updates. Every other client is built without a handler, which tells Telegram
+// not to send it any.
+func BotListenerClient(ctx context.Context, db *gorm.DB, cache cache.Cacher, config *config.TGConfig, token string, handler telegram.UpdateHandler, middlewares ...telegram.Middleware) (*telegram.Client, error) {
+	storage, err := tgstorage.NewSessionStorage(config.Session, db, cache, strings.Split(token, ":")[0])
+	if err != nil {
+		return nil, err
+	}
+	return newClient(ctx, config, handler, storage, middlewares...)
+}
+
 type middlewareOption func(*middlewareConfig)
 
 type middlewareConfig struct {
