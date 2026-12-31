@@ -161,7 +161,14 @@ func (c *CronService) cleanFiles(ctx context.Context) {
 			Pluck("message_id", &thumbMsgIds)
 		ids = append(ids, thumbMsgIds...)
 
-		err := tgc.DeleteMessages(ctx, client, row.ChannelId, ids)
+		ids, err := UnreferencedMessages(c.db, row.ChannelId, ids)
+		if err != nil {
+			c.logger.Error("cron.reference_check_failed", zap.Error(err), zap.Int64("channel_id", row.ChannelId))
+			return
+		}
+		if len(ids) > 0 {
+			err = tgc.DeleteMessages(ctx, client, row.ChannelId, ids)
+		}
 
 		if err != nil {
 			c.logger.Error("cron.file_delete_failed", zap.Error(err), zap.Int64("channel_id", row.ChannelId))
@@ -213,7 +220,10 @@ func (c *CronService) cleanUploads(ctx context.Context) {
 				return
 			}
 
-			err := tgc.DeleteMessages(ctx, client, result.ChannelId, result.Parts)
+			deletable, err := UnreferencedMessages(c.db, result.ChannelId, result.Parts)
+			if err == nil && len(deletable) > 0 {
+				err = tgc.DeleteMessages(ctx, client, result.ChannelId, deletable)
+			}
 			if err != nil {
 				c.logger.Error("failed to delete messages", zap.Error(err))
 				return
@@ -225,7 +235,7 @@ func (c *CronService) cleanUploads(ctx context.Context) {
 			Dims:     []pgtype.ArrayDimension{{Length: int32(len(result.Parts)), LowerBound: 1}},
 		}
 		c.db.Where("part_id = any(?)", items).Where("channel_id = ?", result.ChannelId).
-			Where("user_id = ?", result.UserId).Delete(&models.Upload{}).Delete(&models.Upload{})
+			Where("user_id = ?", result.UserId).Delete(&models.Upload{})
 
 	}
 }
