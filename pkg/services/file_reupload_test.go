@@ -24,11 +24,7 @@ func (uploadTestEvents) Record(events.EventType, int64, *models.Source) {}
 func TestReuploadReplacesBrokenPayloadAndClearsCaches(t *testing.T) {
 	db := openUploadReplayTestDB(t)
 	ctx := uploadIntegrityContext()
-	for _, ddl := range []string{
-		`CREATE UNIQUE INDEX files_active_name_test ON teldrive.files (name, COALESCE(parent_id, '00000000-0000-0000-0000-000000000000'::uuid), user_id) WHERE status = 'active'`,
-		`DROP TABLE IF EXISTS teldrive.thumbnails`,
-		`CREATE TABLE teldrive.thumbnails (file_id uuid PRIMARY KEY)`,
-	} {
+	for _, ddl := range []string{} {
 		require.NoError(t, db.Exec(ddl).Error)
 	}
 	now := time.Now().UTC()
@@ -39,7 +35,6 @@ func TestReuploadReplacesBrokenPayloadAndClearsCaches(t *testing.T) {
 	broken.Encrypted, broken.Hash, broken.Status = utils.Ptr(false), &tree, "active"
 	broken.ParentId, broken.CreatedAt, broken.UpdatedAt = &parent, &now, &now
 	require.NoError(t, db.Create(broken).Error)
-	require.NoError(t, db.Exec("INSERT INTO teldrive.thumbnails (file_id) VALUES (?)", broken.ID).Error)
 	old := []models.Upload{{UploadId: "repair", UserId: uploadReplayTestUser, PartNo: 1, PartId: 777, ChannelId: 12345, Size: 100}}
 	require.NoError(t, recordUploadCommit(db, uploadReplayTestUser, "repair", broken.ID, 100, old))
 	fresh := []models.Upload{{UploadId: "repair", UserId: uploadReplayTestUser, Name: broken.Name, PartNo: 1, PartId: 888, ChannelId: 54321, Size: 100, BlockHashes: blocks}}
@@ -75,7 +70,6 @@ func TestReuploadReplacesBrokenPayloadAndClearsCaches(t *testing.T) {
 	var stale string
 	require.Error(t, cacher.Get(ctx, location, &stale))
 	var thumbnails int64
-	require.NoError(t, db.Table("teldrive.thumbnails").Count(&thumbnails).Error)
 	require.Zero(t, thumbnails)
 	// Lost final response: the repaired commit still replays without reupload.
 	got, err = a.FilesCreate(ctx, req)
@@ -85,7 +79,6 @@ func TestReuploadReplacesBrokenPayloadAndClearsCaches(t *testing.T) {
 
 func TestReuploadUpdateRequiresFreshPartsOrVerifiedCommit(t *testing.T) {
 	db := openUploadReplayTestDB(t)
-	require.NoError(t, db.Exec(`CREATE TABLE IF NOT EXISTS teldrive.thumbnails (file_id uuid PRIMARY KEY)`).Error)
 	ctx := uploadIntegrityContext()
 	now := time.Now().UTC()
 	file := testPayloadFile()

@@ -2,9 +2,9 @@ package services
 
 import (
 	"context"
+	"github.com/tgdrive/teldrive/internal/database"
 	"os"
 	"strconv"
-	"strings"
 	"testing"
 	"time"
 
@@ -41,49 +41,13 @@ func openUploadReplayTestDB(t *testing.T) *gorm.DB {
 	})
 	require.NoError(t, err)
 
-	// The full migration chain needs pgroonga, which a plain test Postgres
-	// does not have. Build only the tables these tests touch, then apply the
-	// real migration file so its SQL is exercised too.
-	for _, ddl := range []string{
-		`CREATE SCHEMA IF NOT EXISTS teldrive`,
-		`DROP TABLE IF EXISTS teldrive.upload_stages`,
-		`DROP TABLE IF EXISTS teldrive.upload_commits`,
-		`DROP TABLE IF EXISTS teldrive.files`,
-		`DROP TABLE IF EXISTS teldrive.uploads`,
-		`CREATE TABLE IF NOT EXISTS teldrive.files (
-			id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
-			name text NOT NULL, type text NOT NULL, mime_type text NOT NULL,
-			size bigint, user_id bigint NOT NULL, status text, parent_id uuid,
-			parts jsonb, channel_id bigint, hash text, encrypted boolean DEFAULT false,
-			starred boolean DEFAULT false, category text, referenced_file_id uuid,
-			created_at timestamp, updated_at timestamp
-		)`,
-		`CREATE TABLE IF NOT EXISTS teldrive.uploads (
-			upload_id text, name text, user_id bigint, part_no int,
-			part_id int PRIMARY KEY, channel_id bigint, size bigint,
-			encrypted boolean DEFAULT false, salt text, block_hashes bytea,
-			created_at timestamp
-		)`,
-	} {
-		require.NoError(t, db.Exec(ddl).Error)
-	}
-	migration, err := os.ReadFile("../../internal/database/migrations/20261122120000_add_upload_commits.sql")
-	require.NoError(t, err)
-	// goose runs only the Up section; the file also contains a Down section
-	// that would drop the table again if executed as one string.
-	up := string(migration)
-	if i := strings.Index(up, "-- +goose Down"); i >= 0 {
-		up = up[:i]
-	}
-	require.NoError(t, db.Exec(up).Error)
-
-	migration, err = os.ReadFile("../../internal/database/migrations/20261212120000_add_upload_staging.sql")
-	require.NoError(t, err)
-	up = string(migration)
-	if i := strings.Index(up, "-- +goose Down"); i >= 0 {
-		up = up[:i]
-	}
-	require.NoError(t, db.Exec(up).Error)
+	// Run the real migrations (needs a pgroonga image) on an empty database, so
+	// these fixtures cannot drift from the schema again.
+	require.NoError(t, db.Exec("DROP SCHEMA IF EXISTS teldrive CASCADE").Error)
+	require.NoError(t, db.Exec("DROP TABLE IF EXISTS public.goose_db_version").Error)
+	require.NoError(t, database.MigrateDB(db))
+	// Fixtures leave updated_at unset; production code always sets it.
+	require.NoError(t, db.Exec("ALTER TABLE teldrive.files ALTER COLUMN updated_at DROP NOT NULL").Error)
 
 	require.NoError(t, db.Where("user_id = ?", uploadReplayTestUser).Delete(&models.UploadStage{}).Error)
 	require.NoError(t, db.Where("user_id = ?", uploadReplayTestUser).Delete(&models.UploadCommit{}).Error)
