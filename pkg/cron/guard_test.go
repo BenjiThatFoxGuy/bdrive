@@ -3,6 +3,7 @@ package cron
 import (
 	"os"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 	"github.com/tgdrive/teldrive/internal/database"
@@ -12,8 +13,8 @@ import (
 
 func TestUnreferencedMessagesProtectsSharedPayloads(t *testing.T) {
 	dsn := os.Getenv("TELDRIVE_DB_DATASOURCE")
-	if dsn == "" {
-		t.Skip("TELDRIVE_DB_DATASOURCE not set")
+	if dsn == "" || os.Getenv("BDRIVE_TEST_DATABASE") != "1" {
+		t.Skip("requires disposable TELDRIVE_DB_DATASOURCE and BDRIVE_TEST_DATABASE=1")
 	}
 	db, err := gorm.Open(postgres.Open(dsn), &gorm.Config{})
 	require.NoError(t, err)
@@ -27,12 +28,26 @@ func TestUnreferencedMessagesProtectsSharedPayloads(t *testing.T) {
 	}
 	insert("gone", "pending_deletion", `[{"id":10},{"id":11}]`)
 	insert("twin", "active", `[{"id":10}]`)
+	since := time.Now().Add(-time.Hour)
+	require.NoError(t, db.Exec("DELETE FROM teldrive.uploads WHERE user_id = 991").Error)
+	for part, uploadID := range map[int]string{13: "in-progress", 14: "orphan:in-progress"} {
+		require.NoError(t, db.Exec(`INSERT INTO teldrive.uploads (upload_id, name, user_id, part_no, part_id, channel_id, size, created_at)
+			VALUES (?, 'x', 991, 1, ?, 55, 1, timezone('utc', now()))`, uploadID, part).Error)
+	}
 
-	got, err := UnreferencedMessages(db, 55, []int{10, 11, 12, 12, 0})
+	got, err := UnreferencedMessages(db, 55, []int{10, 11, 12, 12, 13, 14, 0}, since)
 	require.NoError(t, err)
-	require.Equal(t, []int{11, 12}, got)
+	require.Equal(t, []int{11, 12, 14}, got, "a live upload keeps 13, a superseded one does not keep 14")
 
-	other, err := UnreferencedMessages(db, 56, []int{10})
+	many := make([]int, 70000)
+	for i := range many {
+		many[i] = i + 100
+	}
+	free, err := UnreferencedMessages(db, 55, many, since)
+	require.NoError(t, err)
+	require.Len(t, free, len(many))
+
+	other, err := UnreferencedMessages(db, 56, []int{10}, since)
 	require.NoError(t, err)
 	require.Equal(t, []int{10}, other, "message ids are per channel")
 }

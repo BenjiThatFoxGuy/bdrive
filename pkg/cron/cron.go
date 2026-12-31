@@ -40,6 +40,24 @@ type CronService struct {
 	db     *gorm.DB
 	cnf    *config.ServerCmdConfig
 	logger *zap.Logger
+	// remove replaces the Telegram delete in tests.
+	remove func(ctx context.Context, channelID int64, ids []int) error
+}
+
+// deleteMessages is the only place the cleanup jobs delete from Telegram.
+func (c *CronService) deleteMessages(ctx context.Context, session string, channelID int64, ids []int) error {
+	if len(ids) == 0 {
+		return nil
+	}
+	if c.remove != nil {
+		return c.remove(ctx, channelID, ids)
+	}
+	client, err := tgc.AuthClient(ctx, &c.cnf.TG, session,
+		tgc.NewMiddleware(&c.cnf.TG, tgc.WithFloodWait(), tgc.WithRateLimit())...)
+	if err != nil {
+		return err
+	}
+	return tgc.DeleteMessages(ctx, client, channelID, ids)
 }
 
 func StartCronJobs(ctx context.Context, db *gorm.DB, cnf *config.ServerCmdConfig) error {
@@ -89,6 +107,20 @@ func StartCronJobs(ctx context.Context, db *gorm.DB, cnf *config.ServerCmdConfig
 	return nil
 }
 
+// Serialize Telegram deletion against transactions acquiring a reference.
+func (c *CronService) guardedDelete(ctx context.Context, session string, channel int64, ids []int, cutoff time.Time) error {
+	return c.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if err := tx.Exec("SELECT pg_advisory_xact_lock(?)", channel).Error; err != nil {
+			return err
+		}
+		free, err := UnreferencedMessages(tx, channel, ids, cutoff)
+		if err != nil {
+			return err
+		}
+		return c.deleteMessages(ctx, session, channel, free)
+	})
+}
+
 func (c *CronService) cleanFiles(ctx context.Context) {
 	c.logger.Info("cron.clean_files.started")
 	var results []result
@@ -113,12 +145,10 @@ func (c *CronService) cleanFiles(ctx context.Context) {
 		return
 	}
 
-	middlewares := tgc.NewMiddleware(&c.cnf.TG, tgc.WithFloodWait(), tgc.WithRateLimit())
-
 	for _, row := range results {
 
 		if row.Session == "" {
-			break
+			continue
 		}
 		ids := []int{}
 
@@ -132,31 +162,36 @@ func (c *CronService) cleanFiles(ctx context.Context) {
 
 		}
 
-		client, cerr := tgc.AuthClient(ctx, &c.cnf.TG, row.Session, middlewares...)
-		if cerr != nil {
-			c.logger.Error("cron.client_failed", zap.Error(cerr), zap.Int64("channel_id", row.ChannelId))
-			return
+		// A thumbnail can have been sent to the fallback channel. Message
+		// numbers only have meaning within the channel that issued them.
+		var thumbs []models.Thumbnail
+		if err := c.db.WithContext(ctx).Where("file_id::text = any(?)", pgtype.Array[string]{
+			Elements: fileIds, Valid: true, Dims: []pgtype.ArrayDimension{{Length: int32(len(fileIds)), LowerBound: 1}},
+		}).Find(&thumbs).Error; err != nil {
+			c.logger.Error("cron.thumbnail_lookup_failed", zap.Error(err))
+			continue
 		}
-
-		// Include thumbnail Telegram message IDs for deletion.
-		var thumbMsgIds []int
-		c.db.Table("teldrive.thumbnails").
-			Where("file_id IN ?", fileIds).
-			Pluck("message_id", &thumbMsgIds)
-		ids = append(ids, thumbMsgIds...)
-
-		ids, err := UnreferencedMessages(c.db, row.ChannelId, ids)
-		if err != nil {
-			c.logger.Error("cron.reference_check_failed", zap.Error(err), zap.Int64("channel_id", row.ChannelId))
-			return
+		batches := map[int64][]int{row.ChannelId: ids}
+		for _, thumb := range thumbs {
+			batches[thumb.ChannelId] = append(batches[thumb.ChannelId], thumb.MessageId)
 		}
-		if len(ids) > 0 {
-			err = tgc.DeleteMessages(ctx, client, row.ChannelId, ids)
+		failed := false
+		for channel, batch := range batches {
+			if len(batch) == 0 {
+				continue
+			}
+			if channel == 0 {
+				failed = true
+				break
+			}
+			if err := c.guardedDelete(ctx, row.Session, channel, batch, time.Now().UTC().Add(-c.cnf.TG.Uploads.Retention)); err != nil {
+				c.logger.Error("cron.file_delete_failed", zap.Error(err), zap.Int64("channel_id", channel))
+				failed = true
+				break
+			}
 		}
-
-		if err != nil {
-			c.logger.Error("cron.file_delete_failed", zap.Error(err), zap.Int64("channel_id", row.ChannelId))
-			return
+		if failed {
+			continue
 		}
 
 		items := pgtype.Array[string]{
@@ -165,7 +200,10 @@ func (c *CronService) cleanFiles(ctx context.Context) {
 			Dims:     []pgtype.ArrayDimension{{Length: int32(len(fileIds)), LowerBound: 1}},
 		}
 
-		c.db.Where("id = any($1)", items).Delete(&models.File{})
+		if err := c.db.Table("teldrive.files").Where("id = any(?) AND user_id = ? AND status = 'pending_deletion'", items, row.UserId).Delete(&models.File{}).Error; err != nil {
+			c.logger.Error("cron.file_cleanup_failed", zap.Error(err))
+			continue
+		}
 
 		c.logger.Info("cron.files_cleaned", zap.Int64("user_id", row.UserId), zap.Int64("channel_id", row.ChannelId), zap.Int("file_count", len(fileIds)))
 	}
@@ -174,6 +212,7 @@ func (c *CronService) cleanFiles(ctx context.Context) {
 func (c *CronService) cleanUploads(ctx context.Context) {
 	c.logger.Info("cron.clean_uploads.started")
 	var results []uploadResult
+	cutoff := time.Now().UTC().Add(-c.cnf.TG.Uploads.Retention)
 	if err := c.db.Table("teldrive.uploads as up").
 		Select("JSONB_AGG(up.part_id) as parts,up.channel_id,up.user_id,s.session").
 		Joins("LEFT JOIN teldrive.users as u ON u.user_id = up.user_id").
@@ -186,7 +225,9 @@ func (c *CronService) cleanUploads(ctx context.Context) {
             WHERE s2.user_id = sessions.user_id
         )
     ) as s ON u.user_id = s.user_id`).
-		Where("up.created_at < ?", time.Now().UTC().Add(-c.cnf.TG.Uploads.Retention)).
+		Where("up.created_at < ?", cutoff).
+		Where(`NOT EXISTS (SELECT 1 FROM teldrive.upload_staging st
+			WHERE st.user_id = up.user_id AND st.upload_id = up.upload_id)`).
 		Group("up.channel_id").
 		Group("up.user_id").
 		Group("s.session").
@@ -194,23 +235,16 @@ func (c *CronService) cleanUploads(ctx context.Context) {
 		return
 	}
 
-	middlewares := tgc.NewMiddleware(&c.cnf.TG, tgc.WithFloodWait(), tgc.WithRateLimit())
 	for _, result := range results {
 
-		if result.Session != "" && len(result.Parts) > 0 {
-			client, cerr := tgc.AuthClient(ctx, &c.cnf.TG, result.Session, middlewares...)
-			if cerr != nil {
-				c.logger.Error("cron.client_failed", zap.Error(cerr), zap.Int64("channel_id", result.ChannelId))
-				return
-			}
-
-			deletable, err := UnreferencedMessages(c.db, result.ChannelId, result.Parts)
-			if err == nil && len(deletable) > 0 {
-				err = tgc.DeleteMessages(ctx, client, result.ChannelId, deletable)
-			}
+		if result.Session == "" || result.ChannelId == 0 {
+			continue
+		}
+		if len(result.Parts) > 0 {
+			err := c.guardedDelete(ctx, result.Session, result.ChannelId, result.Parts, cutoff)
 			if err != nil {
 				c.logger.Error("failed to delete messages", zap.Error(err))
-				return
+				continue
 			}
 		}
 		items := pgtype.Array[int]{
@@ -218,8 +252,11 @@ func (c *CronService) cleanUploads(ctx context.Context) {
 			Valid:    true,
 			Dims:     []pgtype.ArrayDimension{{Length: int32(len(result.Parts)), LowerBound: 1}},
 		}
-		c.db.Where("part_id = any(?)", items).Where("channel_id = ?", result.ChannelId).
-			Where("user_id = ?", result.UserId).Delete(&models.Upload{})
+		if err := c.db.Table("teldrive.uploads").Where("part_id = any(?)", items).Where("channel_id = ?", result.ChannelId).
+			Where("user_id = ? AND created_at < ?", result.UserId, cutoff).
+			Where(`NOT EXISTS (SELECT 1 FROM teldrive.upload_staging s WHERE s.user_id=uploads.user_id AND s.upload_id=uploads.upload_id)`).Delete(&models.Upload{}).Error; err != nil {
+			c.logger.Error("cron.upload_cleanup_failed", zap.Error(err))
+		}
 
 	}
 }
