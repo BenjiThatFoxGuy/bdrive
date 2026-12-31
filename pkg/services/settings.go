@@ -27,6 +27,8 @@ func (a *apiService) SettingsRouter() chi.Router {
 	r.Put("/thumbnail", a.handlePutThumbnailSettings)
 	r.Get("/telegram", a.handleGetTelegramAccountSettings)
 	r.Put("/telegram", a.handlePutTelegramAccountSettings)
+	r.Get("/bot-inbox", a.handleGetInboxSettings)
+	r.Put("/bot-inbox", a.handlePutInboxSettings)
 	r.Post("/cache/read-memory/clear", a.handleClearReadMemoryCache)
 	r.Post("/cache/read-disk/clear", a.handleClearReadDiskCache)
 

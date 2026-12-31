@@ -69,6 +69,8 @@ type apiService struct {
 	// clientPool keeps long-lived, authenticated Telegram clients so operations
 	// do not pay the connect/auth cost on every request.
 	clientPool *tgc.ClientPool
+	// inbox is the bot that takes files sent to it in a DM.
+	inbox *inboxRunner
 }
 
 func (a *apiService) newMiddlewares(ctx context.Context, retries int) []telegram.Middleware {
@@ -257,6 +259,7 @@ func NewApiService(db *gorm.DB,
 		activity:           activity.New(),
 		uploadStagingCache: uploadStagingCache,
 		clientPool:         tgc.NewClientPool(db, cache, &cnf.TG),
+		inbox:              newInboxRunner(),
 	}
 }
 
