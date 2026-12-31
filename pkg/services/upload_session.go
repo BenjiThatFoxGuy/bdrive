@@ -134,10 +134,11 @@ func (a *apiService) stageUploadPart(ctx context.Context, userID int64, req *api
 			return nil, &apiError{err: err}
 		}
 		if len(valid) == 1 {
-			// These are the client's latest bytes and they are on Telegram.
-			if err := where().Delete(&models.UploadStage{}).Error; err != nil {
+			stage := models.UploadStage{UserId: userID, UploadId: params.ID, PartNo: params.PartNo, StageKey: stageKey, Name: params.PartName, ChannelId: row.ChannelId, Size: written, BlockHashes: blockHashes, CreatedAt: time.Now().UTC()}
+			if err := a.db.WithContext(ctx).Clauses(clause.OnConflict{Columns: []clause.Column{{Name: "user_id"}, {Name: "upload_id"}, {Name: "part_no"}}, DoUpdates: clause.AssignmentColumns([]string{"stage_key", "name", "channel_id", "size", "block_hashes", "created_at"})}).Create(&stage).Error; err != nil {
 				return nil, &apiError{err: err}
 			}
+			kept = true
 			for _, old := range existing {
 				a.uploadStagingCache.DeletePinned(old.StageKey)
 			}
@@ -163,7 +164,9 @@ func (a *apiService) stageUploadPart(ctx context.Context, userID int64, req *api
 	var replay *models.Upload
 	if committed != nil && err == nil {
 		for _, part := range commit.Parts {
-			if part.PartNo != params.PartNo || !same(part.Size, part.Encrypted, part.BlockHashes) {
+			if part.PartNo != params.PartNo || !same(part.Size, part.Encrypted, part.BlockHashes) ||
+				committed.ChannelId == nil || *committed.ChannelId != part.ChannelId || committed.Parts == nil ||
+				part.PartNo < 1 || part.PartNo > len(*committed.Parts) || (*committed.Parts)[part.PartNo-1].ID != part.PartId {
 				continue
 			}
 			row := models.Upload{
@@ -180,34 +183,43 @@ func (a *apiService) stageUploadPart(ctx context.Context, userID int64, req *api
 		}
 	}
 
-	// Whatever this session held for the part before is now superseded.
-	if err := a.retirePart(ctx, userID, params.ID, params.PartNo); err != nil {
+	// Keep the staged copy of every replay. The source file might be deleted
+	// between this response and the file commit. A conflict in uploads must
+	// never turn an accepted part into an empty session.
+	stage := models.UploadStage{UserId: userID, UploadId: params.ID, PartNo: params.PartNo, StageKey: stageKey, Name: params.PartName, ChannelId: channelID, Size: written, BlockHashes: blockHashes, CreatedAt: time.Now().UTC()}
+	out := staged(stage)
+	err = a.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if replay != nil {
+			if err := tx.Exec("SELECT pg_advisory_xact_lock_shared(?)", replay.ChannelId).Error; err != nil {
+				return err
+			}
+			var current models.File
+			err := tx.Clauses(clause.Locking{Strength: "SHARE"}).Where("user_id=? AND id=? AND status='active'", userID, committed.ID).First(&current).Error
+			if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+				return err
+			}
+			if current.ChannelId == nil || *current.ChannelId != replay.ChannelId || current.Parts == nil || len(*current.Parts) < params.PartNo || (*current.Parts)[params.PartNo-1].ID != replay.PartId {
+				replay = nil
+			}
+		}
+		if err := tx.Model(&models.Upload{}).Where("user_id=? AND upload_id=? AND part_no=?", userID, params.ID, params.PartNo).Update("upload_id", "orphan:"+params.ID).Error; err != nil {
+			return err
+		}
+		if replay != nil {
+			saved := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(replay)
+			if saved.Error != nil {
+				return saved.Error
+			}
+			if saved.RowsAffected == 1 {
+				out = replayUploadPart(*replay)
+			}
+		}
+		return tx.Clauses(clause.OnConflict{Columns: []clause.Column{{Name: "user_id"}, {Name: "upload_id"}, {Name: "part_no"}}, DoUpdates: clause.AssignmentColumns([]string{"stage_key", "name", "channel_id", "size", "block_hashes", "created_at"})}).Create(&stage).Error
+	})
+	if err != nil {
 		return nil, &apiError{err: err}
 	}
-	var out *api.UploadPart
-	if replay != nil {
-		if err := a.db.WithContext(ctx).Clauses(clause.OnConflict{DoNothing: true}).Create(replay).Error; err != nil {
-			return nil, &apiError{err: err}
-		}
-		if err := where().Delete(&models.UploadStage{}).Error; err != nil {
-			return nil, &apiError{err: err}
-		}
-		out = replayUploadPart(*replay)
-	} else {
-		row := models.UploadStage{
-			UserId: userID, UploadId: params.ID, PartNo: params.PartNo, StageKey: stageKey,
-			Name: params.PartName, ChannelId: channelID, Size: written, BlockHashes: blockHashes,
-			CreatedAt: time.Now().UTC(),
-		}
-		if err := a.db.WithContext(ctx).Clauses(clause.OnConflict{
-			Columns:   []clause.Column{{Name: "user_id"}, {Name: "upload_id"}, {Name: "part_no"}},
-			UpdateAll: true,
-		}).Create(&row).Error; err != nil {
-			return nil, &apiError{err: err}
-		}
-		kept = true
-		out = staged(row)
-	}
+	kept = true
 	for _, old := range existing {
 		a.uploadStagingCache.DeletePinned(old.StageKey)
 	}

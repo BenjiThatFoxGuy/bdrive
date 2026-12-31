@@ -676,6 +676,8 @@ func (a *apiService) filesCreate(ctx context.Context, fileIn *api.FileCreate) (*
 				fileDB.ReferencedFileId = utils.Ptr(existing.ID)
 				fileDB.Parts = existing.Parts
 				fileDB.ChannelId = existing.ChannelId
+			} else if fileDB.ReferencedFileId != nil {
+				return errors.New("duplicate changed during commit; retry the upload")
 			}
 		}
 		if _, recovery := ctx.Value(recoveryKey{}).(recoveryTarget); recovery {
@@ -1974,7 +1976,7 @@ func (a *apiService) filesUpdate(ctx context.Context, req *api.FileUpdate, param
 			// Encrypted uploads retain their own ciphertext and salts even
 			// when their plaintext hash matches an existing unencrypted file.
 			if !encrypted {
-				existingFile, err := a.findReadableDuplicate(ctx, tx, currentFile.UserId, treeHash, currentFile.ID)
+				existingFile, err := a.findReadableDuplicate(ctx, tx.Clauses(clause.Locking{Strength: "SHARE", Options: "SKIP LOCKED"}), currentFile.UserId, treeHash, currentFile.ID)
 				if err != nil {
 					return err
 				}
@@ -1983,6 +1985,8 @@ func (a *apiService) filesUpdate(ctx context.Context, req *api.FileUpdate, param
 					updateDb.Parts = existingFile.Parts
 					updateDb.ChannelId = existingFile.ChannelId
 					clearReference = false
+				} else if updateDb.ReferencedFileId != nil {
+					return errors.New("duplicate changed during update; retry the upload")
 				}
 			}
 		}
