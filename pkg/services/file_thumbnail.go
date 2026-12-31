@@ -204,7 +204,7 @@ func (e *extendedService) serveCachedThumb(w http.ResponseWriter, r *http.Reques
 	var data []byte
 	var dlErr error
 	for i, candidate := range candidates {
-		dlErr = runWithCandidate(ctx, candidate, func(ctx context.Context) error {
+		dlErr = e.api.runWithCandidate(ctx, candidate, func(ctx context.Context) error {
 			enc := thumb.Encrypted
 			chId := thumb.ChannelId
 			syntheticFile := &models.File{ID: thumb.ID, ChannelId: &chId, Encrypted: &enc}
@@ -297,7 +297,7 @@ func (e *extendedService) generateThumb(w http.ResponseWriter, r *http.Request, 
 		}
 		ch := make(chan result, 1)
 		done := make(chan struct{})
-		generationErr = runWithCandidate(ctx, candidate, func(ctx context.Context) error {
+		generationErr = e.api.runWithCandidate(ctx, candidate, func(ctx context.Context) error {
 			go func() {
 				defer close(done)
 				src, closeSrc, err := e.openForThumbnail(ctx, candidate.client, file, candidate.botID)
@@ -350,7 +350,7 @@ func (e *extendedService) resolveStreamClients(ctx context.Context, session *mod
 	if write {
 		op = tgc.BotOpUpload
 	}
-	return e.api.telegramClientCandidates(ctx, session.UserId, op, e.api.newMiddlewares(ctx, 5)...)
+	return e.api.telegramClientCandidates(ctx, session.UserId, op)
 }
 
 // buildStreamURL constructs the public ephemeral URL for a file, the same one
@@ -418,7 +418,7 @@ func (e *extendedService) finishThumb(ctx context.Context, w http.ResponseWriter
 	thumbName := strings.TrimSuffix(file.Name, filepath.Ext(file.Name)) + "_thumb.jpg"
 	var msgID int
 	thumbChannelId := *file.ChannelId
-	err = runTelegramWithAuthFallback(ctx, candidates, func(authCtx context.Context, candidate telegramClientCandidate) error {
+	err = e.api.runTelegramWithAuthFallback(ctx, candidates, func(authCtx context.Context, candidate telegramClientCandidate) error {
 		chResult, msgIDResult, upErr := e.api.uploadWithChannelFallback(
 			authCtx, candidate.client, session.UserId, thumbChannelId, uploadData,
 			int64(len(uploadData)), thumbName, e.api.cnf.TG.Uploads.Threads,

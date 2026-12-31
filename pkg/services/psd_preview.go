@@ -130,7 +130,7 @@ func (e *extendedService) spoolPSDPreview(ctx context.Context, f *models.File, s
 		for i, candidate := range candidates {
 			_ = tmp.Truncate(0)
 			_, _ = tmp.Seek(0, io.SeekStart)
-			err = runWithCandidate(ctx, candidate, func(ctx context.Context) error {
+			err = e.api.runWithCandidate(ctx, candidate, func(ctx context.Context) error {
 				r, src, err := e.openForThumbnail(ctx, candidate.client, f, candidate.botID)
 				if err != nil {
 					return err

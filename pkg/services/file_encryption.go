@@ -91,7 +91,7 @@ func (a *apiService) transformFile(ctx context.Context, fileID string, encrypt b
 	newChannel := preferredChannel
 	var oldPartIDs []int
 
-	err = runTelegramWithAuthFallback(ctx, candidates[selected:], func(ctx context.Context, candidate telegramClientCandidate) error {
+	err = a.runTelegramWithAuthFallback(ctx, candidates[selected:], func(ctx context.Context, candidate telegramClientCandidate) error {
 		plainReader, err := reader.NewReader(ctx, candidate.client.API(), a.cache, &file, oldParts, 0, totalPlain-1, &a.cnf.TG, candidate.botID)
 		if err != nil {
 			return err

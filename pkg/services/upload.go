@@ -434,7 +434,7 @@ func (a *apiService) UploadsUpload(ctx context.Context, req *api.UploadsUploadRe
 		return nil, &apiError{err: err}
 	}
 	var out api.UploadPart
-	err = runTelegramWithAuthFallback(ctx, candidates, func(ctx context.Context, candidate telegramClientCandidate) error {
+	err = a.runTelegramWithAuthFallback(ctx, candidates, func(ctx context.Context, candidate telegramClientCandidate) error {
 		logger.Debug("upload.started", zap.String("bot", candidate.botID), zap.Int("bot_no", candidate.index), zap.Int64("size", params.ContentLength))
 		uploadPool := pool.NewPool(candidate.client, int64(a.cnf.TG.PoolSize), a.newMiddlewares(ctx, a.cnf.TG.Uploads.MaxRetries)...)
 		defer uploadPool.Close()

@@ -3,6 +3,7 @@ package services
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 
@@ -153,8 +154,7 @@ func (a *apiService) preloadOneFile(ctx context.Context, logger *zap.Logger, use
 
 	logger.Info("preload.start", zap.String("file_id", file.ID), zap.String("name", file.Name), zap.Int64("size", *file.Size))
 
-	middlewares := tgc.NewMiddleware(&a.cnf.TG, tgc.WithRetry(2), tgc.WithRateLimit(), tgc.WithFloodWait())
-	candidates, err := a.telegramClientCandidates(ctx, userId, tgc.BotOpStream, middlewares...)
+	candidates, err := a.telegramClientCandidates(ctx, userId, tgc.BotOpStream)
 	if err != nil {
 		logger.Error("preload.client_failed", zap.String("file_id", file.ID), zap.Error(err))
 		if a.activity != nil && activityID != "" {
@@ -179,17 +179,16 @@ func (a *apiService) preloadOneFile(ctx context.Context, logger *zap.Logger, use
 		if err != nil {
 			return err
 		}
+		cacheWriter, err := a.fileCache.Store(file.ID, *file.Size)
+		if err != nil {
+			return fmt.Errorf("file does not fit in the cache: %w", err)
+		}
 		lr, err := reader.NewReader(ctx, candidate.client.API(), a.cache, &file, parts, 0, *file.Size-1, &a.cnf.TG, candidate.botID)
 		if err != nil {
+			_ = cacheWriter.Close()
 			return err
 		}
 		defer lr.Close()
-
-		cacheWriter, err := a.fileCache.Store(file.ID, *file.Size)
-		if err != nil {
-			_, _ = io.Copy(io.Discard, lr)
-			return nil
-		}
 
 		// Wrap the reader so activity BytesDone updates live.
 		var src io.Reader = lr
@@ -213,7 +212,7 @@ func (a *apiService) preloadOneFile(ctx context.Context, logger *zap.Logger, use
 		return nil
 	}
 
-	if err := runWithCandidate(ctx, candidate, run); err != nil {
+	if err := a.runWithCandidate(ctx, candidate, run); err != nil {
 		logger.Error("preload.failed", zap.String("file_id", file.ID), zap.Error(err))
 		if a.activity != nil && activityID != "" {
 			a.activity.Fail(activityID, err)

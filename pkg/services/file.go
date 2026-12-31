@@ -195,7 +195,7 @@ func (a *apiService) FilesCategoryStats(ctx context.Context) ([]api.CategoryStat
 func (a *apiService) FilesCopy(ctx context.Context, req *api.FileCopy, params api.FilesCopyParams) (*api.File, error) {
 	userId := auth.GetUser(ctx)
 
-	client, cerr := tgc.AuthClient(ctx, &a.cnf.TG, auth.GetJWTUser(ctx).TgSession, a.newMiddlewares(ctx, 5)...)
+	client, cerr := tgc.AuthClient(ctx, &a.cnf.TG, auth.GetJWTUser(ctx).TgSession)
 	if cerr != nil {
 		return nil, &apiError{err: cerr}
 	}
@@ -569,12 +569,8 @@ func (a *apiService) FilesCreate(ctx context.Context, fileIn *api.FileCreate) (*
 			// hashing=false, and silently re-reading the whole file back from Telegram
 			// would defeat the point of that request. Such files are left unhashed for
 			// `deduplicate --backfill` to pick up later.
-			client, token, botID, cerr := ResolveUserClient(ctx, a.db, a.cache, &a.cnf.TG,
-				a.channelManager, a.botSelector, userId, auth.GetJWTUser(ctx).TgSession)
-			if cerr != nil {
-				logging.FromContext(ctx).Error("dedup hash backfill: resolve client failed", zap.Error(cerr))
-			} else if herr := tgc.RunWithAuth(ctx, client, token, func(ctx context.Context) error {
-				h, err := ComputeFileContentHash(ctx, client, a.cache, &a.cnf.TG, botID, &fileDB)
+			if herr := a.withTelegram(ctx, userId, tgc.BotOpStream, func(ctx context.Context, candidate telegramClientCandidate) error {
+				h, err := ComputeFileContentHash(ctx, candidate.client, a.cache, &a.cnf.TG, candidate.botID, &fileDB)
 				if err != nil {
 					return err
 				}
@@ -1415,7 +1411,7 @@ func (a *apiService) streamZip(ctx context.Context, userId int64, tgSession stri
 		}
 	}()
 
-	candidates, err := a.telegramClientCandidates(ctx, userId, tgc.BotOpStream, a.newMiddlewares(ctx, 5)...)
+	candidates, err := a.telegramClientCandidates(ctx, userId, tgc.BotOpStream)
 	if err != nil {
 		if tgSession == "" {
 			return nil, &apiError{err: errors.New("no Telegram account available for reads"), code: http.StatusForbidden}
@@ -1430,7 +1426,7 @@ func (a *apiService) streamZip(ctx context.Context, userId int64, tgSession stri
 		defer releaseSlot()
 		logger := logging.Component("FILE").With(zap.Int64("user_id", userId))
 		runCandidate := func(candidate telegramClientCandidate, zw *zip.Writer) error {
-			return runWithCandidate(ctx, candidate, func(ctx context.Context) error {
+			return a.runWithCandidate(ctx, candidate, func(ctx context.Context) error {
 				usedNames := make(map[string]int)
 				var folderName string
 				var folderID string
@@ -2289,9 +2285,7 @@ func (e *extendedService) FilesStream(w http.ResponseWriter, r *http.Request, fi
 		return
 	}
 
-	// Streaming setup is already admission-limited. Keep the per-client middleware light.
-	middlewares := tgc.NewMiddleware(&e.api.cnf.TG, tgc.WithRetry(1), tgc.WithRateLimit())
-	candidates, err := e.api.telegramClientCandidates(ctx, session.UserId, tgc.BotOpStream, middlewares...)
+	candidates, err := e.api.telegramClientCandidates(ctx, session.UserId, tgc.BotOpStream)
 	if err != nil {
 		activityErr = err
 		setupFailed = streamStatus(err) == 503
@@ -2303,7 +2297,7 @@ func (e *extendedService) FilesStream(w http.ResponseWriter, r *http.Request, fi
 	for i, candidate := range candidates {
 		committed, err = writeStream(ctx, w, status, contentLength,
 			func(ctx context.Context, f func(context.Context) error) error {
-				return runWithCandidate(ctx, candidate, f)
+				return e.api.runWithCandidate(ctx, candidate, f)
 			},
 			func(ctx context.Context) (io.ReadCloser, error) {
 				// Already cached locally: serve the range without touching Telegram.
@@ -2384,7 +2378,7 @@ func (e *extendedService) servePSDAsPNG(w http.ResponseWriter, r *http.Request, 
 		return
 	}
 
-	candidates, err := e.api.telegramClientCandidates(ctx, session.UserId, tgc.BotOpStream, e.api.newMiddlewares(ctx, 5)...)
+	candidates, err := e.api.telegramClientCandidates(ctx, session.UserId, tgc.BotOpStream)
 	if err != nil {
 		logger.Error("psd.client_failed", zap.Error(err))
 		http.Error(w, err.Error(), http.StatusInternalServerError)
@@ -2392,7 +2386,7 @@ func (e *extendedService) servePSDAsPNG(w http.ResponseWriter, r *http.Request, 
 	}
 	var png *bytes.Buffer
 	for i, candidate := range candidates {
-		err = runWithCandidate(ctx, candidate, func(ctx context.Context) error {
+		err = e.api.runWithCandidate(ctx, candidate, func(ctx context.Context) error {
 			fileParts, err := getParts(ctx, candidate.client, e.api.cache, file)
 			if err != nil {
 				return err

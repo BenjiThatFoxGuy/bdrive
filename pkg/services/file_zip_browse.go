@@ -166,14 +166,14 @@ func (e *extendedService) getFileForZip(ctx context.Context, fileId string, user
 
 // downloadFullFile downloads the entire file into memory via the TG client.
 func (e *extendedService) downloadFullFile(ctx context.Context, file *models.File, session *models.Session, logger *zap.Logger) (*bytes.Buffer, error) {
-	candidates, err := e.api.telegramClientCandidates(ctx, session.UserId, tgc.BotOpStream, e.api.newMiddlewares(ctx, 5)...)
+	candidates, err := e.api.telegramClientCandidates(ctx, session.UserId, tgc.BotOpStream)
 	if err != nil {
 		return nil, fmt.Errorf("resolve Telegram clients: %w", err)
 	}
 	var lastErr error
 	for i, candidate := range candidates {
 		var buf bytes.Buffer
-		err := runWithCandidate(ctx, candidate, func(ctx context.Context) error {
+		err := e.api.runWithCandidate(ctx, candidate, func(ctx context.Context) error {
 			fileParts, err := getParts(ctx, candidate.client, e.api.cache, file)
 			if err != nil {
 				return err
