@@ -523,7 +523,7 @@ func (t *memTier) get(id string) ([]byte, bool) {
 		return nil, false
 	}
 	item := el.Value.(*memItem)
-	if time.Now().After(item.expires) {
+	if !item.pinned && time.Now().After(item.expires) {
 		t.remove(el, item)
 		return nil, false
 	}
@@ -562,7 +562,7 @@ func (t *memTier) evictExpired() {
 	for el := t.lru.Back(); el != nil; {
 		prev := el.Prev()
 		item := el.Value.(*memItem)
-		if now.After(item.expires) {
+		if !item.pinned && now.After(item.expires) {
 			t.remove(el, item)
 		}
 		el = prev
@@ -627,8 +627,8 @@ func (t *diskTier) scan() error {
 	}
 	for _, e := range entries {
 		name := e.Name()
-		if e.IsDir() || strings.HasSuffix(name, ".tmp") {
-			if strings.HasSuffix(name, ".tmp") {
+		if e.IsDir() || strings.Contains(name, ".tmp") {
+			if !e.IsDir() {
 				_ = os.Remove(filepath.Join(t.path, name))
 			}
 			continue
@@ -775,7 +775,9 @@ func (t *diskTier) putItem(id, path string, size int64, pinned bool) {
 
 	now := time.Now()
 	if el, ok := t.items[id]; ok {
-		_ = os.Remove(el.Value.(*diskItem).path)
+		if old := el.Value.(*diskItem).path; old != path {
+			_ = os.Remove(old)
+		}
 		t.lru.Remove(el)
 		t.bytes -= el.Value.(*diskItem).size
 		delete(t.items, id)
@@ -839,12 +841,16 @@ func (t *diskTier) get(id string) (*os.File, int64, bool) {
 		return nil, 0, false
 	}
 	item := el.Value.(*diskItem)
-	if time.Now().After(item.expires) {
+	if !item.pinned && time.Now().After(item.expires) {
 		t.remove(el, item)
 		return nil, 0, false
 	}
 	f, err := os.Open(item.path)
 	if err != nil {
+		// Running out of file handles must not delete the only copy.
+		if item.pinned && !errors.Is(err, os.ErrNotExist) {
+			return nil, 0, false
+		}
 		t.remove(el, item)
 		return nil, 0, false
 	}
@@ -887,7 +893,7 @@ func (t *diskTier) evictExpired() {
 	for el := t.lru.Back(); el != nil; {
 		prev := el.Prev()
 		item := el.Value.(*diskItem)
-		if now.After(item.expires) {
+		if !item.pinned && now.After(item.expires) {
 			t.remove(el, item)
 		}
 		el = prev
