@@ -3,6 +3,7 @@ package services
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
@@ -190,16 +191,23 @@ func (a *apiService) runWithCandidate(ctx context.Context, candidate telegramCli
 	return err
 }
 
+// inputConsumed marks a failure after the operation read input that cannot be
+// read again, so no other account may repeat it.
+type inputConsumed struct{ error }
+
+func (e inputConsumed) Unwrap() error { return e.error }
+
 // runTelegramWithAuthFallback runs the operation on each candidate in turn,
-// moving on only when Telegram rejected the account. An auth rejection happens
-// before anything is written, so trying another account is safe.
+// moving on only when Telegram rejected the account. An operation that reads a
+// one-shot stream must return inputConsumed once it has read any of it.
 func (a *apiService) runTelegramWithAuthFallback(ctx context.Context, candidates []telegramClientCandidate, operation func(context.Context, telegramClientCandidate) error) error {
 	var err error
 	for _, candidate := range candidates {
 		err = a.runWithCandidate(ctx, candidate, func(ctx context.Context) error {
 			return operation(ctx, candidate)
 		})
-		if err == nil || !tgc.IsAuthError(err) {
+		var spent inputConsumed
+		if err == nil || !tgc.IsAuthError(err) || errors.As(err, &spent) {
 			return err
 		}
 	}

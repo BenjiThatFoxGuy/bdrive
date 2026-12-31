@@ -521,6 +521,7 @@ func (a *apiService) filesCreate(ctx context.Context, fileIn *api.FileCreate) (*
 				return nil, &apiError{err: err}
 			}
 			uploads, stages = session.rows, session.stages
+			ctx = withStages(ctx, stages)
 
 			if len(uploads) == 0 {
 				if fileIn.Size.Value > 0 && (len(fileIn.Parts) == 0 || isStagedPartID(fileIn.Parts[0].ID) || fileIn.Parts[0].ID <= 0) {
@@ -619,6 +620,9 @@ func (a *apiService) filesCreate(ctx context.Context, fileIn *api.FileCreate) (*
 	// when a readable canonical payload already exists.
 	if uploadId != "" && len(stages) > 0 {
 		duplicate := (*models.File)(nil)
+		if fileDB.Hash == nil || *fileDB.Hash == "" || fileDB.IsEncrypted() {
+			return nil, &apiError{err: errors.New("cannot verify staged upload hashes or encryption"), code: 409}
+		}
 		if !fileDB.IsEncrypted() && fileDB.Hash != nil && *fileDB.Hash != "" {
 			query := a.db.WithContext(ctx).Where("NOT (name = ? AND parent_id IS NOT DISTINCT FROM ?)", fileDB.Name, fileDB.ParentId)
 			existing, err := a.findReadableDuplicate(ctx, query, userId, *fileDB.Hash, "")
@@ -674,9 +678,15 @@ func (a *apiService) filesCreate(ctx context.Context, fileIn *api.FileCreate) (*
 				fileDB.ChannelId = existing.ChannelId
 			}
 		}
-		//For some reason, gorm conflict clauses are not working with partial index so using raw query
-		if err := database.RetryTransientLock(ctx, database.DefaultLockRetryAttempts, func() error {
-			return tx.Raw(`
+		if _, recovery := ctx.Value(recoveryKey{}).(recoveryTarget); recovery {
+			// Recovery may only INSERT, never take the normal overwrite path.
+			if err := tx.Create(&fileDB).Error; err != nil {
+				return err
+			}
+		} else {
+			//For some reason, gorm conflict clauses are not working with partial index so using raw query
+			if err := database.RetryTransientLock(ctx, database.DefaultLockRetryAttempts, func() error {
+				return tx.Raw(`
 				INSERT INTO teldrive.files (
 					name, parent_id, user_id, mime_type, category, parts,
 					size, type, encrypted, updated_at, channel_id, status, hash, referenced_file_id
@@ -699,15 +709,16 @@ func (a *apiService) filesCreate(ctx context.Context, fileIn *api.FileCreate) (*
 					referenced_file_id = EXCLUDED.referenced_file_id
 				RETURNING *
 			`,
-				fileDB.Name, fileDB.ParentId, fileDB.UserId, fileDB.MimeType,
-				fileDB.Category, fileDB.Parts, fileDB.Size, fileDB.Type,
-				fileDB.Encrypted, fileDB.UpdatedAt, fileDB.ChannelId, fileDB.Status,
-				fileDB.Hash, fileDB.ReferencedFileId,
-			).Scan(&fileDB).Error
-		}); err != nil {
-			return err
-		}
+					fileDB.Name, fileDB.ParentId, fileDB.UserId, fileDB.MimeType,
+					fileDB.Category, fileDB.Parts, fileDB.Size, fileDB.Type,
+					fileDB.Encrypted, fileDB.UpdatedAt, fileDB.ChannelId, fileDB.Status,
+					fileDB.Hash, fileDB.ReferencedFileId,
+				).Scan(&fileDB).Error
+			}); err != nil {
+				return err
+			}
 
+		}
 		// An upsert can repair an existing file without changing its ID.
 		// Drop its old thumbnail atomically with the replacement payload.
 		if fileDB.Type == string(api.FileTypeFile) {
@@ -1787,6 +1798,7 @@ func (a *apiService) filesUpdate(ctx context.Context, req *api.FileUpdate, param
 			return nil, &apiError{err: err}
 		}
 		uploads, stages = session.rows, session.stages
+		ctx = withStages(ctx, stages)
 		if len(uploads) == 0 && (!req.Size.IsSet() || req.Size.Value > 0) {
 			committed, err := a.committedUploadFile(ctx, userId, uploadId)
 			if err != nil {
@@ -1867,6 +1879,9 @@ func (a *apiService) filesUpdate(ctx context.Context, req *api.FileUpdate, param
 	// prevents PATCH retries from creating a second physical copy.
 	if uploadId != "" && len(stages) > 0 {
 		var duplicate *models.File
+		if !blockHashesCover(uploads, req.Parts) {
+			return nil, &apiError{err: errors.New("missing upload hashes; resend missing parts"), code: 409}
+		}
 		if blockHashesCover(uploads, req.Parts) {
 			var allBlockHashes []byte
 			for _, upload := range uploads {
@@ -1927,7 +1942,11 @@ func (a *apiService) filesUpdate(ctx context.Context, req *api.FileUpdate, param
 	err := a.db.Transaction(func(tx *gorm.DB) error {
 		// Fetch current file to check if it's a deduplicated copy (ReferencedFileId is set)
 		var currentFile models.File
-		if err := tx.Where("id = ? AND user_id = ?", params.ID, userId).First(&currentFile).Error; err != nil {
+		targetQuery := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("id = ? AND user_id = ? AND status='active'", params.ID, userId)
+		if recovery, ok := ctx.Value(recoveryKey{}).(recoveryTarget); ok {
+			targetQuery = validPlaceholder(targetQuery, userId, uploadId).Where("id=? AND size=?", recovery.id, recovery.size)
+		}
+		if err := targetQuery.First(&currentFile).Error; err != nil {
 			return err
 		}
 
@@ -1992,6 +2011,11 @@ func (a *apiService) filesUpdate(ctx context.Context, req *api.FileUpdate, param
 		// Invalidate cached thumbnail when file content changes so the next
 		// request regenerates it from the new bytes.
 		if isContentUpdate {
+			// A placeholder left by an older version is a normal file again.
+			if err := tx.Model(&models.File{}).Where("id = ? AND upload_state IS NOT NULL", params.ID).
+				UpdateColumn("upload_state", nil).Error; err != nil {
+				return err
+			}
 			tx.Where("file_id = ?", params.ID).Delete(&models.Thumbnail{})
 			// New content replaces any inline copy, which would win on reads.
 			if err := tx.Where("file_id = ? AND key = ?", params.ID, "inline_content").Delete(&models.FileMetadata{}).Error; err != nil {
@@ -2005,6 +2029,9 @@ func (a *apiService) filesUpdate(ctx context.Context, req *api.FileUpdate, param
 			committed := uploads
 			if updateDb.ReferencedFileId != nil {
 				committed = nil
+			}
+			if err := tx.Where("user_id=? AND upload_id=? AND file_id=?", userId, uploadId, params.ID).Delete(&models.UploadFinalization{}).Error; err != nil {
+				return err
 			}
 			if err := recordUploadCommit(tx, userId, uploadId, params.ID, req.Size.Value, committed); err != nil {
 				return err

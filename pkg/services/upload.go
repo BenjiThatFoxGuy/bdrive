@@ -12,6 +12,7 @@ import (
 	"io"
 	"slices"
 	"sort"
+	"sync/atomic"
 	"time"
 
 	"github.com/tgdrive/teldrive/internal/activity"
@@ -81,6 +82,18 @@ func (a *apiService) UploadsDelete(ctx context.Context, params api.UploadsDelete
 	if a.commits.busy(sessionKey(userId, params.ID)) {
 		return nil
 	}
+	unlock := a.commits.locks.lock(sessionKey(userId, params.ID))
+	defer unlock()
+	// An older version accepted this upload and has not finished it: these bytes
+	// are the only copy of a file the client was told it had.
+	var accepted int64
+	if err := a.db.Model(&models.UploadFinalization{}).Where("user_id = ? AND upload_id = ? AND status <> ?", userId, params.ID, "completed").
+		Count(&accepted).Error; err != nil {
+		return &api.ErrorStatusCode{StatusCode: 500, Response: api.Error{Message: err.Error(), Code: 500}}
+	}
+	if accepted > 0 {
+		return nil
+	}
 	// Scoped to the caller: the upload id is chosen by the client, so without this
 	// anyone could delete another user's in-progress upload by naming its id.
 	var stages []models.UploadStage
@@ -128,9 +141,17 @@ func (a *apiService) UploadsPartsById(ctx context.Context, params api.UploadsPar
 		if slices.ContainsFunc(parts, func(p models.Upload) bool { return p.PartNo == stage.PartNo }) {
 			continue
 		}
+		channel := stage.ChannelId
+		if channel == 0 && a.channelManager != nil {
+			// Rows written by an earlier version. Best effort: a client must
+			// still be able to see what the server holds.
+			if current, err := a.resolveUploadChannel(ctx, userId); err == nil {
+				channel = current
+			}
+		}
 		parts = append(parts, models.Upload{
 			UploadId: stage.UploadId, UserId: stage.UserId, Name: stage.Name,
-			PartNo: stage.PartNo, PartId: stagedPartID(stage.PartNo), ChannelId: stage.ChannelId,
+			PartNo: stage.PartNo, PartId: stagedPartID(stage.PartNo), ChannelId: channel,
 			Size: stage.Size, BlockHashes: stage.BlockHashes,
 		})
 	}
@@ -245,6 +266,17 @@ func (a *apiService) UploadsUpload(ctx context.Context, req *api.UploadsUploadRe
 	}
 
 	userId := auth.GetUser(ctx)
+	if !isUploadStageMaterialization(ctx) {
+		key := sessionKey(userId, params.ID)
+		if a.commits.busy(key) {
+			return nil, &apiError{err: errCommitRunning, code: 503}
+		}
+		unlock := a.commits.locks.acquire(key, true)
+		defer unlock()
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+	}
 	activityID := ""
 	if a.activity != nil && userId != 0 {
 		activityID = a.activity.Start(activity.Operation{
@@ -289,16 +321,19 @@ func (a *apiService) UploadsUpload(ctx context.Context, req *api.UploadsUploadRe
 		return nil, &apiError{err: err}
 	}
 	var out api.UploadPart
-	err = a.runTelegramWithAuthFallback(ctx, candidates, func(ctx context.Context, candidate telegramClientCandidate) error {
+	body := &countingReader{reader: req.Content.Data}
+	err = a.runTelegramWithAuthFallback(ctx, candidates, func(ctx context.Context, candidate telegramClientCandidate) (failed error) {
+		defer func() {
+			if failed != nil && body.read.Load() > 0 {
+				failed = inputConsumed{failed}
+			}
+		}()
 		logger.Debug("upload.started", zap.String("bot", candidate.botID), zap.Int("bot_no", candidate.index), zap.Int64("size", params.ContentLength))
 		uploadPool := pool.NewPool(candidate.client, int64(a.cnf.TG.PoolSize), a.newMiddlewares(ctx, a.cnf.TG.Uploads.MaxRetries)...)
 		defer uploadPool.Close()
 
-		// Re-create the plaintext hasher and reader on each candidate. The
-		// fallback helper only retries before this callback, so no body bytes
-		// have been consumed when a bot is selected after user auth failure.
 		var blockHasher *hash.BlockHasher
-		var reader io.Reader = req.Content.Data
+		var reader io.Reader = body
 		if params.Hashing.Value {
 			blockHasher = hash.NewBlockHasher()
 			reader = io.TeeReader(reader, blockHasher)
@@ -332,7 +367,7 @@ func (a *apiService) UploadsUpload(ctx context.Context, req *api.UploadsUploadRe
 			return err
 		}
 		doc, ok := msgDocument(message)
-		if !ok || (doc.Size == 0 && doc.Size != fileSize) {
+		if !ok || doc.Size != fileSize {
 			return ErrUploadFailed
 		}
 
@@ -372,6 +407,17 @@ func (a *apiService) UploadsUpload(ctx context.Context, req *api.UploadsUploadRe
 	}
 	logger.Debug("upload.complete", zap.Int("message_id", out.PartId), zap.Int64("final_size", out.Size), zap.Bool("encrypted", out.Encrypted))
 	return &out, nil
+}
+
+type countingReader struct {
+	reader io.Reader
+	read   atomic.Int64
+}
+
+func (r *countingReader) Read(p []byte) (int, error) {
+	n, err := r.reader.Read(p)
+	r.read.Add(int64(n))
+	return n, err
 }
 
 func msgDocument(m tg.MessageClass) (*tg.Document, bool) {

@@ -306,7 +306,7 @@ func (a *apiService) createInlineFile(ctx context.Context, fileIn *api.FileCreat
 			if err := tx.Where("upload_id = ? AND user_id = ?", uploadId, userId).Delete(&models.Upload{}).Error; err != nil {
 				return err
 			}
-			if err := tx.Where("upload_id = ? AND user_id = ?", uploadId, userId).Delete(&models.UploadStage{}).Error; err != nil {
+			if err := deleteStages(tx, userId, uploadId, stages); err != nil {
 				return err
 			}
 		}

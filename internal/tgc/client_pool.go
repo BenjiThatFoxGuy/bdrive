@@ -280,7 +280,9 @@ func (p *ClientPool) ReportError(client *telegram.Client, err error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	for key, entry := range p.entries {
-		if entry.client == client {
+		// One still connecting reports its own failure, which is then
+		// remembered for a while.
+		if entry.client == client && entry.connected {
 			delete(p.entries, key)
 			entry.cancel()
 			p.logger.Warn("client.evicted", zap.String("bot_id", entry.botID), zap.Error(err))

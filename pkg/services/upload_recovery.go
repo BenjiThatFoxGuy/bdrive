@@ -12,13 +12,18 @@ import (
 	"strings"
 	"time"
 
+	"bytes"
 	"github.com/go-chi/chi/v5"
+	"github.com/google/uuid"
 	"github.com/tgdrive/teldrive/internal/api"
 	"github.com/tgdrive/teldrive/internal/auth"
 	"github.com/tgdrive/teldrive/internal/crypt"
+	"github.com/tgdrive/teldrive/internal/hash"
 	"github.com/tgdrive/teldrive/internal/logging"
 	"github.com/tgdrive/teldrive/pkg/models"
+	"github.com/tgdrive/teldrive/pkg/types"
 	"go.uber.org/zap"
+	"gorm.io/gorm"
 )
 
 // UploadRecoveryRouter returns a chi router for the upload recovery API.
@@ -190,10 +195,41 @@ func (a *apiService) handleDownloadStaged(w http.ResponseWriter, r *http.Request
 		return
 	}
 
+	// Parts that exist only on Telegram would be missing from the download.
+	var elsewhere int64
+	if err := a.db.WithContext(ctx).Raw(`
+		SELECT COUNT(*) FROM teldrive.uploads u
+		WHERE u.user_id = ? AND u.upload_id = ? AND NOT EXISTS (
+			SELECT 1 FROM teldrive.upload_staging s
+			WHERE s.user_id = u.user_id AND s.upload_id = u.upload_id AND s.part_no = u.part_no)`,
+		userId, uploadId).Scan(&elsewhere).Error; err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	if elsewhere > 0 {
+		http.Error(w, "some parts are no longer staged here; use Retry to rebuild the file", http.StatusConflict)
+		return
+	}
+
 	// Compute total size.
 	var totalSize int64
-	for _, s := range stages {
+	for i, s := range stages {
+		if s.PartNo != i+1 {
+			http.Error(w, "missing staged part", 409)
+			return
+		}
 		totalSize += s.Size
+	}
+	if finErr != nil && !errors.Is(finErr, gorm.ErrRecordNotFound) {
+		http.Error(w, "cannot check expected size", 500)
+		return
+	}
+	if finErr == nil {
+		var original models.File
+		if err := a.db.WithContext(ctx).Where("id=? AND user_id=?", fin.FileId, userId).First(&original).Error; err != nil || original.Size == nil || *original.Size != totalSize {
+			http.Error(w, "staged size does not match the original", 409)
+			return
+		}
 	}
 
 	// Determine original name.
@@ -263,6 +299,33 @@ func (a *apiService) handleDownloadStaged(w http.ResponseWriter, r *http.Request
 	io.Copy(w, body)
 }
 
+// ResumeAcceptedUploads finishes uploads that an earlier version accepted for
+// background finalization. That worker is gone, and the client was told these
+// files were safe.
+func (a *apiService) ResumeAcceptedUploads(ctx context.Context) {
+	var jobs []models.UploadFinalization
+	if err := a.db.WithContext(ctx).Where("status IN ?", []string{"pending", "retrying", "finalizing"}).Order("created_at").Find(&jobs).Error; err != nil {
+		logging.Component("RECOVERY").Warn("upload.resume_list_failed", zap.Error(err))
+		return
+	}
+	for _, job := range jobs {
+		if ctx.Err() != nil {
+			return
+		}
+		claims := &types.JWTClaims{}
+		claims.Subject = strconv.FormatInt(job.UserId, 10)
+		logger := logging.Component("RECOVERY").With(zap.String("upload_id", job.UploadId), zap.String("file_id", job.FileId))
+		switch _, err := a.commitRecovered(auth.WithClaims(ctx, claims), job.UserId, job.UploadId); {
+		case errors.Is(err, errCommitRunning):
+			logger.Info("upload.resume_running")
+		case err != nil:
+			logger.Warn("upload.resume_failed", zap.Error(err))
+		default:
+			logger.Info("upload.resumed")
+		}
+	}
+}
+
 // --- POST /api/uploads/{uploadId}/retry ---
 
 type retryResponse struct {
@@ -286,9 +349,29 @@ func (a *apiService) sessionInUse(ctx context.Context, userID int64, uploadID st
 	return recent > 0, err
 }
 
+type recoveryTarget struct {
+	id   string
+	size int64
+}
+type recoveryKey struct{}
+
+func validPlaceholder(db *gorm.DB, user int64, upload string) *gorm.DB {
+	return db.Model(&models.File{}).Where(`user_id = ? AND type='file' AND status='active' AND parts IS NULL
+ AND upload_state IN ('accepted','failed','finalizing') AND NOT EXISTS
+ (SELECT 1 FROM teldrive.file_metadata m WHERE m.file_id=files.id AND m.key='inline_content')
+ AND EXISTS (SELECT 1 FROM teldrive.upload_finalizations j WHERE j.file_id=files.id AND j.user_id=files.user_id
+ AND j.upload_id=? AND j.status NOT IN ('completed','abandoned'))`, user, upload)
+}
+
 // commitRecovered turns an abandoned session into a file through the normal
 // create path. It never adopts an existing file that merely has the same name.
 func (a *apiService) commitRecovered(ctx context.Context, userID int64, uploadID string) (*api.File, error) {
+	return a.commits.run(ctx, sessionKey(userID, uploadID), "recover", a.commitWait(), func(ctx context.Context) (*api.File, error) {
+		return a.recoverLocked(ctx, userID, uploadID)
+	})
+}
+
+func (a *apiService) recoverLocked(ctx context.Context, userID int64, uploadID string) (*api.File, error) {
 	session, err := a.loadUploadSession(ctx, userID, uploadID)
 	if err != nil {
 		return nil, err
@@ -296,49 +379,61 @@ func (a *apiService) commitRecovered(ctx context.Context, userID int64, uploadID
 	if len(session.rows) == 0 {
 		return nil, &apiError{err: errors.New("no staged parts found for this upload"), code: http.StatusNotFound}
 	}
+	var staged int64
+	if err := a.db.WithContext(ctx).Model(&models.UploadStage{}).
+		Where("user_id = ? AND upload_id = ?", userID, uploadID).Count(&staged).Error; err != nil {
+		return nil, err
+	}
+	if int(staged) > len(session.stages) {
+		return nil, &apiError{err: errors.New("some staged parts cannot be read right now; nothing was changed"), code: http.StatusConflict}
+	}
 	size, err := session.plainSize()
 	if err != nil {
 		return nil, &apiError{err: err, code: http.StatusConflict}
 	}
-	short := uploadID
-	if len(short) > 8 {
-		short = short[:8]
-	}
-	request := &api.FileCreate{
-		Name: "recovered-" + short + "-" + session.rows[0].Name, Type: api.FileCreateTypeFile,
-		UploadId: api.NewOptString(uploadID), Size: api.NewOptInt64(size),
-		MimeType: api.NewOptString("application/octet-stream"), Path: api.NewOptString("/"),
-		Encrypted: api.NewOptBool(session.rows[0].Encrypted),
-	}
-
-	// An accepted-but-unfinished upload already has its row, with the real
-	// name and folder. Finish that one.
-	var placeholder models.File
-	err = a.db.WithContext(ctx).Raw(`
-		SELECT f.* FROM teldrive.files f
-		JOIN teldrive.upload_finalizations u ON u.file_id = f.id
-		WHERE u.user_id = ? AND u.upload_id = ? AND f.user_id = ? AND f.parts IS NULL AND f.status = 'active'
-		LIMIT 1`, userID, uploadID, userID).Scan(&placeholder).Error
-	if err != nil {
-		return nil, err
-	}
-	if placeholder.ID != "" && placeholder.ParentId != nil {
-		request.Name = placeholder.Name
-		request.Path = api.OptString{}
-		request.ParentId = api.NewOptString(*placeholder.ParentId)
-	}
-
-	file, err := a.FilesCreate(ctx, request)
-	if err != nil {
-		return nil, err
-	}
-	if placeholder.ID != "" && placeholder.ID != file.ID.Value {
-		if err := a.db.WithContext(ctx).Where("id = ? AND user_id = ? AND parts IS NULL", placeholder.ID, userID).
-			Delete(&models.File{}).Error; err != nil {
-			return nil, err
+	// Never assume a prefix is a complete legacy file. Re-read the actual
+	// staged bytes before allowing a retry to consume them.
+	var digest []byte
+	for _, st := range session.stages {
+		entry, ok := a.uploadStagingCache.OpenPinned(st.StageKey)
+		if !ok {
+			return nil, models.ErrInvalidFile
 		}
+		h := hash.NewBlockHasher()
+		n, err := io.Copy(h, entry)
+		_ = entry.Close()
+		if err != nil || n != st.Size || len(st.BlockHashes) == 0 || !bytes.Equal(h.Sum(), st.BlockHashes) {
+			return nil, &apiError{err: errors.New("staged bytes could not be verified"), code: 409}
+		}
+		digest = append(digest, st.BlockHashes...)
 	}
-	return file, nil
+	var job models.UploadFinalization
+	db := a.db.WithContext(ctx)
+	err = db.Where("user_id=? AND upload_id=?", userID, uploadID).First(&job).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		// No destination was ever accepted. Keep it separate and identify it
+		// as a possible partial recovery, not a completed original.
+		name := "recovered-partial-" + uuid.NewString() + "-" + session.rows[0].Name
+		req := &api.FileCreate{Name: name, Type: api.FileCreateTypeFile, UploadId: api.NewOptString(uploadID), Size: api.NewOptInt64(size), MimeType: api.NewOptString("application/octet-stream"), Path: api.NewOptString("/"), Encrypted: api.NewOptBool(session.rows[0].Encrypted)}
+		return a.trackCommit(context.WithValue(ctx, recoveryKey{}, recoveryTarget{}), userID, name, uploadID, size, func(ctx context.Context) (*api.File, error) { return a.filesCreate(ctx, req) })
+	}
+	if err != nil {
+		return nil, err
+	}
+	var placeholder models.File
+	if err := validPlaceholder(db, userID, uploadID).Where("id=?", job.FileId).First(&placeholder).Error; err != nil {
+		return nil, &apiError{err: errors.New("original upload destination cannot be verified"), code: 409}
+	}
+	if placeholder.Size == nil || *placeholder.Size != size || size <= 0 || len(session.stages) != len(session.rows) || placeholder.IsEncrypted() {
+		return nil, &apiError{err: errors.New("incomplete or incompatible staged upload"), code: 409}
+	}
+	if placeholder.Hash != nil && *placeholder.Hash != "" && *placeholder.Hash != hash.SumToHex(hash.ComputeTreeHash(digest)) {
+		return nil, &apiError{err: errors.New("staged hash differs from the accepted file"), code: 409}
+	}
+	target := recoveryTarget{id: placeholder.ID, size: size}
+	return a.trackCommit(context.WithValue(ctx, recoveryKey{}, target), userID, placeholder.Name, uploadID, size, func(ctx context.Context) (*api.File, error) {
+		return a.filesUpdate(ctx, &api.FileUpdate{UploadId: api.NewOptString(uploadID), Size: api.NewOptInt64(size)}, api.FilesUpdateParams{ID: placeholder.ID})
+	})
 }
 
 func (a *apiService) handleRetryUpload(w http.ResponseWriter, r *http.Request) {
@@ -393,6 +488,12 @@ func (a *apiService) handleAbandonUpload(w http.ResponseWriter, r *http.Request)
 	userId := auth.GetUser(ctx)
 	uploadId := chi.URLParam(r, "uploadId")
 	logger := logging.Component("RECOVERY")
+	if a.commits.busy(sessionKey(userId, uploadId)) {
+		http.Error(w, "this upload is still in progress", 409)
+		return
+	}
+	unlock := a.commits.locks.lock(sessionKey(userId, uploadId))
+	defer unlock()
 
 	inUse, err := a.sessionInUse(ctx, userId, uploadId)
 	if err != nil {
@@ -416,36 +517,27 @@ func (a *apiService) handleAbandonUpload(w http.ResponseWriter, r *http.Request)
 	var bytesFreed int64
 	partsRemoved := len(stages)
 
-	// Delete pinned cache entries.
+	// A failed database change must never leave a live row without its bytes.
+	err = a.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if err := deleteStages(tx, userId, uploadId, stages); err != nil {
+			return err
+		}
+		if err := tx.Model(&models.Upload{}).Where("user_id=? AND upload_id=?", userId, uploadId).Update("upload_id", "orphan:"+uploadId).Error; err != nil {
+			return err
+		}
+		if err := validPlaceholder(tx, userId, uploadId).Delete(&models.File{}).Error; err != nil {
+			return err
+		}
+		return tx.Model(&models.UploadFinalization{}).Where("user_id=? AND upload_id=? AND status <> 'completed'", userId, uploadId).Updates(map[string]any{"status": "abandoned", "updated_at": time.Now().UTC()}).Error
+	})
+	if err != nil {
+		logger.Error("upload.abandon_failed", zap.Error(err))
+		http.Error(w, "could not abandon this upload", 500)
+		return
+	}
 	for _, stage := range stages {
 		bytesFreed += stage.Size
 		a.uploadStagingCache.DeletePinned(stage.StageKey)
-	}
-
-	// Set finalization status to abandoned if it exists.
-	a.db.WithContext(ctx).Model(&models.UploadFinalization{}).
-		Where("user_id = ? AND upload_id = ?", userId, uploadId).
-		Updates(map[string]any{
-			"status":     "abandoned",
-			"updated_at": time.Now().UTC(),
-		})
-
-	// Delete staging + upload rows.
-	a.db.WithContext(ctx).Where("user_id = ? AND upload_id = ?", userId, uploadId).Delete(&models.UploadStage{})
-	// Parts already on Telegram go to the delayed cleanup, which skips any
-	// message a file still uses.
-	a.db.WithContext(ctx).Model(&models.Upload{}).Where("user_id = ? AND upload_id = ?", userId, uploadId).
-		Update("upload_id", "orphan:"+uploadId)
-
-	// Delete placeholder file if Parts IS NULL and UploadState IN (accepted, failed).
-	var fin models.UploadFinalization
-	if err := a.db.WithContext(ctx).Where("user_id = ? AND upload_id = ?", userId, uploadId).First(&fin).Error; err == nil {
-		var file models.File
-		if err := a.db.WithContext(ctx).Where("id = ? AND user_id = ?", fin.FileId, userId).First(&file).Error; err == nil {
-			if file.Parts == nil && file.UploadState != nil && (*file.UploadState == "accepted" || *file.UploadState == "failed") {
-				a.db.WithContext(ctx).Where("id = ? AND user_id = ?", fin.FileId, userId).Delete(&models.File{})
-			}
-		}
 	}
 
 	logger.Info("upload.abandoned",

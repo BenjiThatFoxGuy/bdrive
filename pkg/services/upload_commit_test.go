@@ -163,7 +163,7 @@ func TestCommitOutlivesTheRequestAndRetriesJoinIt(t *testing.T) {
 	cancel()
 	var apiErr *apiError
 	require.True(t, errors.As(err, &apiErr))
-	require.Equal(t, http.StatusConflict, apiErr.code)
+	require.Equal(t, http.StatusServiceUnavailable, apiErr.code, "rclone retries 503, not 409")
 
 	// Deleting the session mid-commit must not pull the data away.
 	require.NoError(t, f.a.UploadsDelete(f.ctx, api.UploadsDeleteParams{ID: "s1"}))
@@ -201,4 +201,19 @@ func TestConcurrentRetriesOfOnePartKeepItsBytes(t *testing.T) {
 	stages, err := f.a.cachedUploadStages(f.ctx, uploadReplayTestUser, "s1")
 	require.NoError(t, err)
 	require.Len(t, stages, 1, "one readable copy, despite an expired cache TTL")
+}
+
+// A deleted file's messages are on their way out, so re-sending its bytes under
+// the same upload id must keep them rather than point at those messages.
+func TestReplayNeverRevivesADeletedFile(t *testing.T) {
+	f := newCommitFixture(t)
+	f.sendPart(t, "s1", "bytes")
+	file, err := f.create(f.ctx, "a.bin", "s1", 5)
+	require.NoError(t, err)
+	require.NoError(t, f.db.Model(&models.File{}).Where("id = ?", file.ID.Value).Update("status", "pending_deletion").Error)
+
+	require.True(t, isStagedPartID(f.sendPart(t, "s1", "bytes").PartId))
+	_, err = f.create(f.ctx, "a.bin", "s1", 5)
+	require.NoError(t, err)
+	require.EqualValues(t, 2, f.sends.Load())
 }

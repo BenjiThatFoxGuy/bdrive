@@ -26,13 +26,23 @@ type commitJobs struct {
 	mu       sync.Mutex
 	running  map[string]*commitJob
 	sessions map[string]int // running jobs per upload session
+	failed   map[string]failedCommit
 	locks    keyedMutex
 }
 
+// How long a failure waits for a retry to collect it.
+const failedCommitTTL = 10 * time.Minute
+
+type failedCommit struct {
+	err error
+	at  time.Time
+}
+
 type commitJob struct {
-	done chan struct{}
-	file *api.File
-	err  error
+	waiting int // requests blocked on done, guarded by commitJobs.mu
+	done    chan struct{}
+	file    *api.File
+	err     error
 }
 
 // busy reports whether a commit for the session is in progress.
@@ -48,6 +58,13 @@ func (c *commitJobs) run(ctx context.Context, session, request string, wait time
 	key := session + "|" + request
 	c.mu.Lock()
 	job := c.running[key]
+	if last, ok := c.failed[key]; job == nil && ok {
+		delete(c.failed, key)
+		if time.Since(last.at) < failedCommitTTL {
+			c.mu.Unlock()
+			return nil, last.err
+		}
+	}
 	if job == nil {
 		if c.running == nil {
 			c.running = map[string]*commitJob{}
@@ -58,7 +75,13 @@ func (c *commitJobs) run(ctx context.Context, session, request string, wait time
 		c.sessions[session]++
 		go c.execute(context.WithoutCancel(ctx), session, key, job, fn)
 	}
+	job.waiting++
 	c.mu.Unlock()
+	defer func() {
+		c.mu.Lock()
+		job.waiting--
+		c.mu.Unlock()
+	}()
 
 	if wait <= 0 {
 		wait = defaultCommitWait
@@ -69,7 +92,7 @@ func (c *commitJobs) run(ctx context.Context, session, request string, wait time
 	case <-job.done:
 		return job.file, job.err
 	case <-timer.C:
-		return nil, &apiError{err: errCommitRunning, code: http.StatusConflict}
+		return nil, &apiError{err: errCommitRunning, code: http.StatusServiceUnavailable}
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
@@ -88,6 +111,19 @@ func (c *commitJobs) execute(parent context.Context, session, key string, job *c
 		}
 		c.mu.Lock()
 		delete(c.running, key)
+		// Otherwise a retry would start the whole send again, and a commit
+		// that always fails after the wait would be retried for ever.
+		if job.err != nil && job.waiting == 0 {
+			if c.failed == nil {
+				c.failed = map[string]failedCommit{}
+			}
+			for k, last := range c.failed {
+				if time.Since(last.at) >= failedCommitTTL {
+					delete(c.failed, k)
+				}
+			}
+			c.failed[key] = failedCommit{err: job.err, at: time.Now()}
+		}
 		if c.sessions[session]--; c.sessions[session] == 0 {
 			delete(c.sessions, session)
 		}
@@ -107,11 +143,14 @@ type keyedMutex struct {
 }
 
 type keyedEntry struct {
-	mu   sync.Mutex
+	mu   sync.RWMutex
 	refs int
 }
 
-func (k *keyedMutex) lock(key string) func() {
+func (k *keyedMutex) lock(key string) func() { return k.acquire(key, false) }
+
+// External parts may run in parallel with each other but not with a commit.
+func (k *keyedMutex) acquire(key string, part bool) func() {
 	k.mu.Lock()
 	if k.locks == nil {
 		k.locks = map[string]*keyedEntry{}
@@ -123,9 +162,17 @@ func (k *keyedMutex) lock(key string) func() {
 	}
 	entry.refs++
 	k.mu.Unlock()
-	entry.mu.Lock()
+	if part {
+		entry.mu.RLock()
+	} else {
+		entry.mu.Lock()
+	}
 	return func() {
-		entry.mu.Unlock()
+		if part {
+			entry.mu.RUnlock()
+		} else {
+			entry.mu.Unlock()
+		}
 		k.mu.Lock()
 		if entry.refs--; entry.refs == 0 {
 			delete(k.locks, key)

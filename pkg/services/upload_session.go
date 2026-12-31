@@ -84,11 +84,11 @@ func (a *apiService) stageUploadPart(ctx context.Context, userID int64, req *api
 	}
 	blockHashes := blockHasher.Sum()
 
+	// Clients need a real channel id back.
 	channelID := params.ChannelId.Value
 	if channelID == 0 {
 		if channelID, err = a.resolveUploadChannel(ctx, userID); err != nil {
-			logging.FromContext(ctx).Warn("upload.channel_unresolved", zap.Error(err))
-			channelID = 0
+			return nil, &apiError{err: fmt.Errorf("no upload channel: %w", err), code: http.StatusServiceUnavailable}
 		}
 	}
 
@@ -99,7 +99,11 @@ func (a *apiService) stageUploadPart(ctx context.Context, userID int64, req *api
 		return a.db.WithContext(ctx).Where("user_id = ? AND upload_id = ? AND part_no = ?", userID, params.ID, params.PartNo)
 	}
 	staged := func(row models.UploadStage) *api.UploadPart {
-		return &api.UploadPart{Name: row.Name, PartId: stagedPartID(row.PartNo), ChannelId: row.ChannelId, PartNo: row.PartNo, Size: row.Size}
+		channel := row.ChannelId
+		if channel == 0 {
+			channel = channelID
+		}
+		return &api.UploadPart{Name: row.Name, PartId: stagedPartID(row.PartNo), ChannelId: channel, PartNo: row.PartNo, Size: row.Size}
 	}
 
 	var existing []models.UploadStage
@@ -130,19 +134,34 @@ func (a *apiService) stageUploadPart(ctx context.Context, userID int64, req *api
 			return nil, &apiError{err: err}
 		}
 		if len(valid) == 1 {
+			// These are the client's latest bytes and they are on Telegram.
+			if err := where().Delete(&models.UploadStage{}).Error; err != nil {
+				return nil, &apiError{err: err}
+			}
+			for _, old := range existing {
+				a.uploadStagingCache.DeletePinned(old.StageKey)
+			}
 			return replayUploadPart(row), nil
 		}
 	}
 
 	// The same bytes were committed before (a lost response): point at the
 	// existing message instead of sending them again.
+	// Only while that file is still there: a deleted file's messages are on
+	// their way out, so its bytes have to be kept and sent again.
 	var commit models.UploadCommit
-	err = a.db.WithContext(ctx).Where("user_id = ? AND upload_id = ?", userID, params.ID).First(&commit).Error
-	if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+	committed, err := a.committedUploadFile(ctx, userID, params.ID)
+	if err != nil {
 		return nil, &apiError{err: err}
 	}
+	if committed != nil {
+		err = a.db.WithContext(ctx).Where("user_id = ? AND upload_id = ?", userID, params.ID).First(&commit).Error
+		if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, &apiError{err: err}
+		}
+	}
 	var replay *models.Upload
-	if err == nil {
+	if committed != nil && err == nil {
 		for _, part := range commit.Parts {
 			if part.PartNo != params.PartNo || !same(part.Size, part.Encrypted, part.BlockHashes) {
 				continue
@@ -233,16 +252,36 @@ func (a *apiService) loadUploadSession(ctx context.Context, userID int64, upload
 	}
 	s.stages = stages
 	for _, stage := range stages {
-		if slices.ContainsFunc(s.rows, func(row models.Upload) bool { return row.PartNo == stage.PartNo }) {
-			continue
-		}
-		s.rows = append(s.rows, models.Upload{
+		held := models.Upload{
 			UploadId: stage.UploadId, UserId: stage.UserId, Name: stage.Name, PartNo: stage.PartNo,
 			ChannelId: stage.ChannelId, Size: stage.Size, BlockHashes: stage.BlockHashes,
-		})
+		}
+		i := slices.IndexFunc(s.rows, func(row models.Upload) bool { return row.PartNo == stage.PartNo })
+		switch {
+		case i < 0:
+			s.rows = append(s.rows, held)
+		case s.rows[i].Encrypted || stage.Encrypted:
+			return s, errors.New("cannot mix encrypted and staged parts")
+		case supersedes(stage, s.rows[i]):
+			s.rows[i] = held
+		default:
+			valid, err := a.checkedUploadParts(ctx, []models.Upload{s.rows[i]})
+			if err != nil {
+				return s, err
+			}
+			if len(valid) != 1 {
+				s.rows[i] = held
+			}
+		}
 	}
 	sort.SliceStable(s.rows, func(i, j int) bool { return s.rows[i].PartNo < s.rows[j].PartNo })
 	return s, nil
+}
+
+// supersedes reports that the staged copy of a part is not what was sent to
+// Telegram under the same number.
+func supersedes(stage models.UploadStage, row models.Upload) bool {
+	return row.Encrypted || row.Size != stage.Size || len(row.BlockHashes) == 0 || !bytes.Equal(row.BlockHashes, stage.BlockHashes)
 }
 
 // plainSize checks that the parts are exactly 1..n and returns the size of the
@@ -279,13 +318,23 @@ func (a *apiService) retireMismatched(ctx context.Context, userID int64, uploadI
 	}
 }
 
+type frozenStagesKey struct{}
+
+// withStages pins a commit to the staged copies it loaded and hashed. A part
+// re-sent meanwhile has another key and is left for the next commit.
+func withStages(ctx context.Context, stages []models.UploadStage) context.Context {
+	return context.WithValue(ctx, frozenStagesKey{}, stages)
+}
+
 // materializeStagedUploads sends the parts that are only staged to Telegram, a
 // few at a time, all into one channel. Each part is recorded as soon as it is
 // sent, so a restart or failure resumes where it stopped.
 func (a *apiService) materializeStagedUploads(ctx context.Context, userID int64, uploadID, fileName string, uploads []models.Upload) ([]models.Upload, error) {
-	var stages []models.UploadStage
-	if err := a.db.WithContext(ctx).Where("user_id = ? AND upload_id = ?", userID, uploadID).Find(&stages).Error; err != nil {
-		return nil, err
+	stages, frozen := ctx.Value(frozenStagesKey{}).([]models.UploadStage)
+	if !frozen {
+		if err := a.db.WithContext(ctx).Where("user_id = ? AND upload_id = ?", userID, uploadID).Find(&stages).Error; err != nil {
+			return nil, err
+		}
 	}
 	stageKeys := make(map[int]string, len(stages))
 	for _, stage := range stages {
@@ -364,14 +413,8 @@ func (a *apiService) materializeStagedUploads(ctx context.Context, userID int64,
 				return fmt.Errorf("send part %d to Telegram: %w", upload.PartNo, err)
 			}
 			upload.PartId, upload.ChannelId, upload.Size = part.PartId, part.ChannelId, part.Size
-			// The message exists now, so this must be recorded even if the
-			// rest of the commit is being cancelled.
-			if err := a.db.WithContext(context.WithoutCancel(ctx)).
-				Where("user_id = ? AND upload_id = ? AND stage_key = ?", userID, uploadID, stageKeys[upload.PartNo]).
-				Delete(&models.UploadStage{}).Error; err != nil {
-				return err
-			}
-			a.uploadStagingCache.DeletePinned(stageKeys[upload.PartNo])
+			// The staged copy stays until the file is saved, so a commit that
+			// fails halfway loses nothing.
 			commit.Update(commitID, func(op *activity.Operation) { op.PartsDone++ })
 			return nil
 		})

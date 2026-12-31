@@ -217,7 +217,7 @@ func (a *apiService) NewError(ctx context.Context, err error) *api.ErrorStatusCo
 			message = apiError.Error()
 		}
 		logger := logging.Component("API")
-		if code == http.StatusConflict {
+		if code == http.StatusConflict || errors.Is(apiError.err, errCommitRunning) {
 			// 409 is a control signal for retrying clients, not a server
 			// failure. Logging every retry at error level buried the real
 			// errors in a flood of duplicate lines.

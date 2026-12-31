@@ -253,13 +253,16 @@ func (a *apiService) pendingUploads(ctx context.Context, userID int64) []api.Act
 		Idle     int32
 	}
 	err := a.db.WithContext(ctx).Raw(`
-		SELECT upload_id, MIN(name) AS name, COUNT(*) AS parts, SUM(size) AS bytes,
+		SELECT upload_id, MIN(name) AS name, COUNT(DISTINCT part_no) AS parts, SUM(size) AS bytes,
 		       GREATEST(EXTRACT(EPOCH FROM (timezone('utc', now()) - MAX(created_at))), 0)::int AS idle
 		FROM (
-			SELECT upload_id, name, size, created_at FROM teldrive.upload_staging WHERE user_id = @user
-			UNION ALL
-			SELECT upload_id, name, size, created_at FROM teldrive.uploads
-			WHERE user_id = @user AND upload_id NOT LIKE 'orphan:%' AND upload_id NOT LIKE 'transform:%'
+			-- A sent part stays staged until the file is saved: count it once.
+			SELECT DISTINCT ON (upload_id, part_no) upload_id, part_no, name, size, created_at FROM (
+				SELECT upload_id, part_no, name, size, created_at FROM teldrive.upload_staging WHERE user_id = @user
+				UNION ALL
+				SELECT upload_id, part_no, name, size, created_at FROM teldrive.uploads
+				WHERE user_id = @user AND upload_id NOT LIKE 'orphan:%' AND upload_id NOT LIKE 'transform:%'
+			) every ORDER BY upload_id, part_no, created_at DESC
 		) held
 		GROUP BY upload_id ORDER BY idle LIMIT 20`, map[string]any{"user": userID}).Scan(&rows).Error
 	if err != nil {

@@ -347,6 +347,7 @@ func buildUploadStagingCache(cnf *config.ServerCmdConfig, lg *zap.Logger) (*file
 func setupServer(cfg *config.ServerCmdConfig, db *gorm.DB, cache cache.Cacher, lg *zap.Logger, botSelector tgc.BotSelector, eventBroadcaster events.EventBroadcaster, fileCache *filecache.Cache, uploadStagingCache *filecache.Cache) (*http.Server, services.ShortlinkResolver) {
 
 	apiSrv := services.NewApiService(db, cfg, cache, botSelector, eventBroadcaster, fileCache, uploadStagingCache)
+	go apiSrv.ResumeAcceptedUploads(context.Background())
 
 	srv, err := api.NewServer(apiSrv, auth.NewSecurityHandler(db, cache, &cfg.JWT), api.WithErrorHandler(auth.HTTPErrorHandler))
 
