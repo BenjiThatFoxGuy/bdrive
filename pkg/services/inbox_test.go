@@ -2,6 +2,8 @@ package services
 
 import (
 	"context"
+	"net/http"
+	"net/http/httptest"
 	"strconv"
 	"strings"
 	"testing"
@@ -9,11 +11,13 @@ import (
 	"github.com/gotd/td/tg"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/tgdrive/teldrive/internal/auth"
 	"github.com/tgdrive/teldrive/internal/cache"
 	"github.com/tgdrive/teldrive/internal/config"
 	"github.com/tgdrive/teldrive/internal/tgc"
 	"github.com/tgdrive/teldrive/internal/tgstorage"
 	"github.com/tgdrive/teldrive/pkg/models"
+	"github.com/tgdrive/teldrive/pkg/types"
 )
 
 // fakeInbox stands in for Telegram.
@@ -221,4 +225,45 @@ func TestBotInboxAsksOnceForAnAlbum(t *testing.T) {
 	for _, f := range items[0].Files {
 		assert.NotContains(t, f.Name, "/")
 	}
+}
+
+func TestBotInboxSetting(t *testing.T) {
+	in, _, _ := newTestInbox(t)
+	a, user := in.a, inboxTestPeer().UserID
+	a.inbox = newInboxRunner()
+	a.cnf.JWT.Secret = "test-secret"
+	for _, q := range []string{"DELETE FROM teldrive.bots", "DELETE FROM teldrive.sessions", "DELETE FROM teldrive.instance_settings"} {
+		require.NoError(t, a.db.Exec(q).Error)
+	}
+	t.Cleanup(func() {
+		a.db.Exec("DELETE FROM teldrive.bots")
+		a.db.Exec("DELETE FROM teldrive.instance_settings")
+	})
+	require.NoError(t, a.db.Create(&models.Bot{UserId: user, Token: "42:secret"}).Error)
+	require.NoError(t, a.db.Create(&models.Session{UserId: user, Hash: "h", Session: "s"}).Error)
+	claims := &types.JWTClaims{Hash: "h"}
+	claims.Subject = strconv.FormatInt(user, 10)
+	token, err := auth.Encode(a.cnf.JWT.Secret, claims)
+	require.NoError(t, err)
+
+	call := func(method, body, bearer string) (int, string) {
+		request := httptest.NewRequest(method, "/bot-inbox", strings.NewReader(body))
+		if bearer != "" {
+			request.Header.Set("Authorization", "Bearer "+bearer)
+		}
+		recorder := httptest.NewRecorder()
+		a.SettingsRouter().ServeHTTP(recorder, request)
+		return recorder.Code, recorder.Body.String()
+	}
+
+	code, _ := call(http.MethodPut, `{"botId":42}`, "")
+	assert.Equal(t, http.StatusUnauthorized, code)
+	code, _ = call(http.MethodPut, `{"botId":99}`, token)
+	assert.Equal(t, http.StatusBadRequest, code, "only your own bots")
+	code, body := call(http.MethodPut, `{"botId":42}`, token)
+	require.Equal(t, http.StatusOK, code, body)
+	code, body = call(http.MethodGet, "", token)
+	require.Equal(t, http.StatusOK, code, body)
+	assert.JSONEq(t, `{"botId":42,"status":"connecting","bots":[{"botId":42,"userName":""}]}`, body)
+	assert.NotContains(t, body, "secret", "tokens stay on the server")
 }
