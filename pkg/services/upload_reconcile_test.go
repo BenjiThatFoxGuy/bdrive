@@ -27,8 +27,8 @@ const uploadReplayTestUser = int64(987654322)
 func openUploadReplayTestDB(t *testing.T) *gorm.DB {
 	t.Helper()
 	dsn := os.Getenv("TELDRIVE_DB_DATASOURCE")
-	if dsn == "" {
-		t.Skip("TELDRIVE_DB_DATASOURCE not set")
+	if dsn == "" || os.Getenv("BDRIVE_TEST_DATABASE") != "1" {
+		t.Skip("requires disposable TELDRIVE_DB_DATASOURCE and BDRIVE_TEST_DATABASE=1")
 	}
 	db, err := gorm.Open(postgres.Open(dsn), &gorm.Config{
 		NamingStrategy: schema.NamingStrategy{TablePrefix: "teldrive.", SingularTable: false},
