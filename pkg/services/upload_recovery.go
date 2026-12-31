@@ -30,6 +30,7 @@ import (
 func (a *apiService) UploadRecoveryRouter() http.Handler {
 	r := chi.NewRouter()
 	r.Get("/stuck", a.handleStuckUploads)
+	r.Get("/diagnostics", a.handleUploadDiagnostics)
 	r.Get("/catalogue", a.handleCatalogue)
 	r.Post("/catalogue", a.handleCatalogue)
 	r.Get("/{uploadId}/download", a.handleDownloadStaged)
@@ -490,9 +491,15 @@ func (a *apiService) handleAbandonUpload(w http.ResponseWriter, r *http.Request)
 	userId := auth.GetUser(ctx)
 	uploadId := chi.URLParam(r, "uploadId")
 	logger := logging.Component("RECOVERY")
-	if a.commits.busy(sessionKey(userId, uploadId)) {
+	// force is the deliberate "give up on this file": it stops a running
+	// commit and ignores how recently a part arrived.
+	force := r.URL.Query().Get("force") == "1"
+	if !force && a.commits.busy(sessionKey(userId, uploadId)) {
 		http.Error(w, "this upload is still in progress", 409)
 		return
+	}
+	if force {
+		defer a.commits.discard(sessionKey(userId, uploadId))()
 	}
 	unlock := a.commits.locks.lock(sessionKey(userId, uploadId))
 	defer unlock()
@@ -502,7 +509,7 @@ func (a *apiService) handleAbandonUpload(w http.ResponseWriter, r *http.Request)
 		http.Error(w, "could not inspect this upload", http.StatusInternalServerError)
 		return
 	}
-	if inUse {
+	if inUse && !force {
 		http.Error(w, "this upload is still in progress", http.StatusConflict)
 		return
 	}
