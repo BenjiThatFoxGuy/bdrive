@@ -4,7 +4,6 @@ import (
 	"context"
 	"github.com/tgdrive/teldrive/internal/database"
 	"os"
-	"strconv"
 	"testing"
 	"time"
 
@@ -16,11 +15,8 @@ import (
 	"gorm.io/gorm/schema"
 
 	"github.com/tgdrive/teldrive/internal/api"
-	"github.com/tgdrive/teldrive/internal/auth"
-	"github.com/tgdrive/teldrive/internal/config"
 	"github.com/tgdrive/teldrive/internal/utils"
 	"github.com/tgdrive/teldrive/pkg/models"
-	"github.com/tgdrive/teldrive/pkg/types"
 	"gorm.io/datatypes"
 )
 
@@ -108,26 +104,11 @@ func TestUploadCommitReplay(t *testing.T) {
 	require.NotNil(t, committed)
 	assert.Equal(t, file.ID, committed.ID)
 
-	restored, err := a.restoreCommittedParts(ctx, uploadReplayTestUser, "replay-session")
-	require.NoError(t, err)
-	require.Len(t, restored, 1)
-	assert.Equal(t, 777, restored[0].PartId)
-	assert.Equal(t, int64(-1001234567890), restored[0].ChannelId)
-	assert.Equal(t, []byte{1, 2, 3}, restored[0].BlockHashes)
-
-	// Replaying again must not insert a second row or a second Telegram ref.
-	restored, err = a.restoreCommittedParts(ctx, uploadReplayTestUser, "replay-session")
-	require.NoError(t, err)
-	require.Len(t, restored, 1)
-
-	// A deleted file frees the session id; no stale parts may be restored.
+	// A deleted file frees the session id.
 	require.NoError(t, db.Delete(&file).Error)
 	committed, err = a.committedUploadFile(ctx, uploadReplayTestUser, "replay-session")
 	require.NoError(t, err)
 	assert.Nil(t, committed)
-	restored, err = a.restoreCommittedParts(ctx, uploadReplayTestUser, "replay-session")
-	require.NoError(t, err)
-	assert.Empty(t, restored)
 }
 
 func TestUploadCommitUpsert(t *testing.T) {
@@ -164,79 +145,4 @@ func TestUploadPartsAreContiguous(t *testing.T) {
 			assert.Equal(t, tt.contig, uploadPartsAreContiguous(tt.parts))
 		})
 	}
-}
-
-func TestUploadUploadRetiresConflictingPartRows(t *testing.T) {
-	db := openUploadReplayTestDB(t)
-	claims := &types.JWTClaims{}
-	claims.Subject = strconv.FormatInt(uploadReplayTestUser, 10)
-	ctx := auth.WithClaims(context.Background(), claims)
-
-	stale := models.Upload{
-		UploadId: "stale-session", UserId: uploadReplayTestUser, Name: "song.flac",
-		PartNo: 1, PartId: 999, Size: 100,
-	}
-	require.NoError(t, db.Create(&stale).Error)
-
-	a := &apiService{db: db, cnf: &config.ServerCmdConfig{}, lookupFileParts: testPayloadLookup}
-	require.NoError(t, a.retireStaleUploadSession(ctx, uploadReplayTestUser, "stale-session"))
-
-	var left int64
-	require.NoError(t, db.Model(&models.Upload{}).
-		Where("upload_id = ? AND user_id = ?", "stale-session", uploadReplayTestUser).
-		Count(&left).Error)
-	assert.Zero(t, left, "a conflicting part must retire the session, not leave a duplicate part number")
-}
-
-func TestUploadEndpointsReplayFromCommit(t *testing.T) {
-	db := openUploadReplayTestDB(t)
-	claims := &types.JWTClaims{}
-	claims.Subject = strconv.FormatInt(uploadReplayTestUser, 10)
-	ctx := auth.WithClaims(context.Background(), claims)
-
-	now := time.Now().UTC()
-	size := int64(100)
-	no := false
-	file := models.File{
-		Name: "song.flac", Type: "file", MimeType: "audio/flac", Size: &size,
-		UserId: uploadReplayTestUser, Status: "active", Encrypted: &no,
-		CreatedAt: &now, UpdatedAt: &now,
-		ChannelId: utils.Ptr(int64(-1001234567890)),
-		Parts:     utils.Ptr(datatypes.NewJSONSlice([]api.Part{{ID: 555}})),
-	}
-	require.NoError(t, db.Create(&file).Error)
-	uploads := []models.Upload{{
-		UploadId: "endpoint-session", UserId: uploadReplayTestUser, Name: "song.flac",
-		PartNo: 1, PartId: 555, ChannelId: -1001234567890, Size: size,
-	}}
-	require.NoError(t, db.Create(&uploads).Error)
-	require.NoError(t, db.Transaction(func(tx *gorm.DB) error {
-		return recordUploadCommit(tx, uploadReplayTestUser, "endpoint-session", file.ID, size, uploads)
-	}))
-	require.NoError(t, db.Where("upload_id = ? AND user_id = ?", "endpoint-session", uploadReplayTestUser).
-		Delete(&models.Upload{}).Error)
-
-	// Minimal service: if the replay guard misses, these calls fall through
-	// to client creation and fail instead of reaching Telegram.
-	a := &apiService{db: db, cnf: &config.ServerCmdConfig{}, lookupFileParts: testPayloadLookup}
-
-	parts, err := a.UploadsPartsById(ctx, api.UploadsPartsByIdParams{ID: "endpoint-session"})
-	require.NoError(t, err)
-	require.Len(t, parts, 1)
-	assert.Equal(t, 555, parts[0].PartId)
-
-	part, err := a.UploadsUpload(ctx, nil, api.UploadsUploadParams{
-		ID: "endpoint-session", PartNo: 1, ContentLength: size,
-		PartName: "song.flac", FileName: "song.flac",
-	})
-	require.NoError(t, err)
-	require.NotNil(t, part)
-	assert.Equal(t, 555, part.PartId)
-	assert.Equal(t, size, part.Size)
-
-	var count int64
-	require.NoError(t, db.Model(&models.Upload{}).
-		Where("upload_id = ? AND user_id = ?", "endpoint-session", uploadReplayTestUser).
-		Count(&count).Error)
-	assert.Equal(t, int64(1), count, "replay must create exactly one part row")
 }

@@ -26,14 +26,14 @@ func TestCanDeferUploadFinalizationRequiresDurablePlainStaging(t *testing.T) {
 	}
 
 	cases := []struct {
-		name       string
-		requested  bool
-		encrypted  bool
-		size       int64
-		direct     bool
-		durable    bool
-		uploads    []models.Upload
-		stages     []models.UploadStage
+		name      string
+		requested bool
+		encrypted bool
+		size      int64
+		direct    bool
+		durable   bool
+		uploads   []models.Upload
+		stages    []models.UploadStage
 	}{
 		{name: "not requested", requested: false, size: 11, durable: true, uploads: uploads, stages: stages},
 		{name: "encrypted", requested: true, encrypted: true, size: 11, durable: true, uploads: uploads, stages: stages},

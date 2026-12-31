@@ -214,6 +214,8 @@ type TGUpload struct {
 	Threads                 int           `default:"8" description:"Number of upload threads"`
 	MaxRetries              int           `default:"10" description:"Maximum upload retry attempts"`
 	Retention               time.Duration `default:"7d" description:"Upload retention period"`
+	CommitWait              time.Duration `default:"80s" description:"How long a file create waits for staged parts to reach Telegram before asking the client to retry; the work continues either way"`
+	CommitParallel          int           `default:"4" description:"Staged parts sent to Telegram at once during a commit"`
 	FinalizationInterval    time.Duration `default:"30s" description:"Background finalization worker poll interval"`
 	FinalizationMaxAttempts int           `default:"20" description:"Max materialization retry attempts before permanent failure"`
 	FinalizationBackoffCap  time.Duration `default:"6h" description:"Max delay between finalization retries"`

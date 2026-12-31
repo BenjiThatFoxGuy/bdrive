@@ -1,0 +1,412 @@
+package services
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"slices"
+	"sort"
+	"time"
+
+	"github.com/tgdrive/teldrive/internal/activity"
+	"github.com/tgdrive/teldrive/internal/api"
+	"github.com/tgdrive/teldrive/internal/crypt"
+	"github.com/tgdrive/teldrive/internal/hash"
+	"github.com/tgdrive/teldrive/internal/logging"
+	"github.com/tgdrive/teldrive/internal/tgc"
+	"github.com/tgdrive/teldrive/pkg/models"
+	"go.uber.org/zap"
+	"golang.org/x/sync/errgroup"
+	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
+)
+
+// A staged part has no Telegram message yet, but clients of the original
+// protocol require a positive part id before they will create the file. They
+// get a placeholder far above any real message id; the server never stores it
+// and always derives the real ids from its own session rows.
+const stagedPartIDBase = 2_000_000_000
+
+func stagedPartID(partNo int) int { return stagedPartIDBase + partNo }
+
+func isStagedPartID(id int) bool { return id > stagedPartIDBase }
+
+const defaultCommitParallel = 4
+
+func (a *apiService) commitWait() time.Duration {
+	return a.cnf.TG.Uploads.CommitWait
+}
+
+// stageUploadPart accepts an unencrypted part into the staging cache. Telegram
+// is not touched until the whole file is known and has been checked for a
+// duplicate. Re-sent parts are recognised by content, never by size alone.
+func (a *apiService) stageUploadPart(ctx context.Context, userID int64, req *api.UploadsUploadReqWithContentType, params api.UploadsUploadParams, activityID string) (*api.UploadPart, error) {
+	if a.uploadStagingCache == nil {
+		return nil, &apiError{err: errors.New("upload staging cache is unavailable; refusing an unprotected upload"), code: http.StatusServiceUnavailable}
+	}
+	nonce := make([]byte, 8)
+	if _, err := rand.Read(nonce); err != nil {
+		return nil, &apiError{err: err}
+	}
+	// A key per attempt: overlapping retries can never clobber each other.
+	stageKey := uploadStageKey(userID, params.ID, params.PartNo) + "-" + hex.EncodeToString(nonce)
+
+	writer, err := a.uploadStagingCache.StorePinned(stageKey, params.ContentLength)
+	if err != nil {
+		return nil, &apiError{err: fmt.Errorf("stage upload part: %w", err), code: http.StatusInsufficientStorage}
+	}
+	a.activity.Update(activityID, func(op *activity.Operation) {
+		op.Phase = "staging-upload-part"
+		op.CacheName, op.CacheAction, op.CacheTier = "upload-staging", "write", "disk"
+	})
+	blockHasher := hash.NewBlockHasher()
+	written, copyErr := io.Copy(io.MultiWriter(writer, blockHasher), withActivityProgress(req.Content.Data, a.activity, activityID))
+	closeErr := writer.Close()
+	kept := false
+	defer func() {
+		if !kept {
+			a.uploadStagingCache.DeletePinned(stageKey)
+		}
+	}()
+	switch {
+	case copyErr != nil:
+		return nil, &apiError{err: copyErr}
+	case closeErr != nil:
+		return nil, &apiError{err: closeErr}
+	case written != params.ContentLength:
+		return nil, &apiError{err: fmt.Errorf("upload part size mismatch: received %d, expected %d", written, params.ContentLength), code: http.StatusBadRequest}
+	}
+	blockHashes := blockHasher.Sum()
+
+	channelID := params.ChannelId.Value
+	if channelID == 0 {
+		if channelID, err = a.resolveUploadChannel(ctx, userID); err != nil {
+			logging.FromContext(ctx).Warn("upload.channel_unresolved", zap.Error(err))
+			channelID = 0
+		}
+	}
+
+	unlock := a.commits.locks.lock(fmt.Sprintf("part|%s|%d", sessionKey(userID, params.ID), params.PartNo))
+	defer unlock()
+
+	where := func() *gorm.DB {
+		return a.db.WithContext(ctx).Where("user_id = ? AND upload_id = ? AND part_no = ?", userID, params.ID, params.PartNo)
+	}
+	staged := func(row models.UploadStage) *api.UploadPart {
+		return &api.UploadPart{Name: row.Name, PartId: stagedPartID(row.PartNo), ChannelId: row.ChannelId, PartNo: row.PartNo, Size: row.Size}
+	}
+
+	var existing []models.UploadStage
+	if err := where().Find(&existing).Error; err != nil {
+		return nil, &apiError{err: err}
+	}
+	if len(existing) == 1 && existing[0].Size == written && bytes.Equal(existing[0].BlockHashes, blockHashes) {
+		if entry, ok := a.uploadStagingCache.OpenPinned(existing[0].StageKey); ok {
+			_ = entry.Close()
+			return staged(existing[0]), nil
+		}
+	}
+
+	same := func(size int64, encrypted bool, hashes []byte) bool {
+		return !encrypted && size == written && bytes.Equal(hashes, blockHashes)
+	}
+
+	var live []models.Upload
+	if err := where().Find(&live).Error; err != nil {
+		return nil, &apiError{err: err}
+	}
+	for _, row := range live {
+		if !same(row.Size, row.Encrypted, row.BlockHashes) {
+			continue
+		}
+		valid, err := a.checkedUploadParts(ctx, []models.Upload{row})
+		if err != nil {
+			return nil, &apiError{err: err}
+		}
+		if len(valid) == 1 {
+			return replayUploadPart(row), nil
+		}
+	}
+
+	// The same bytes were committed before (a lost response): point at the
+	// existing message instead of sending them again.
+	var commit models.UploadCommit
+	err = a.db.WithContext(ctx).Where("user_id = ? AND upload_id = ?", userID, params.ID).First(&commit).Error
+	if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil, &apiError{err: err}
+	}
+	var replay *models.Upload
+	if err == nil {
+		for _, part := range commit.Parts {
+			if part.PartNo != params.PartNo || !same(part.Size, part.Encrypted, part.BlockHashes) {
+				continue
+			}
+			row := models.Upload{
+				UploadId: params.ID, UserId: userID, Name: part.Name, PartNo: part.PartNo, PartId: part.PartId,
+				ChannelId: part.ChannelId, Size: part.Size, BlockHashes: part.BlockHashes, CreatedAt: time.Now().UTC(),
+			}
+			valid, err := a.checkedUploadParts(ctx, []models.Upload{row})
+			if err != nil {
+				return nil, &apiError{err: err}
+			}
+			if len(valid) == 1 {
+				replay = &row
+			}
+		}
+	}
+
+	// Whatever this session held for the part before is now superseded.
+	if err := a.retirePart(ctx, userID, params.ID, params.PartNo); err != nil {
+		return nil, &apiError{err: err}
+	}
+	var out *api.UploadPart
+	if replay != nil {
+		if err := a.db.WithContext(ctx).Clauses(clause.OnConflict{DoNothing: true}).Create(replay).Error; err != nil {
+			return nil, &apiError{err: err}
+		}
+		if err := where().Delete(&models.UploadStage{}).Error; err != nil {
+			return nil, &apiError{err: err}
+		}
+		out = replayUploadPart(*replay)
+	} else {
+		row := models.UploadStage{
+			UserId: userID, UploadId: params.ID, PartNo: params.PartNo, StageKey: stageKey,
+			Name: params.PartName, ChannelId: channelID, Size: written, BlockHashes: blockHashes,
+			CreatedAt: time.Now().UTC(),
+		}
+		if err := a.db.WithContext(ctx).Clauses(clause.OnConflict{
+			Columns:   []clause.Column{{Name: "user_id"}, {Name: "upload_id"}, {Name: "part_no"}},
+			UpdateAll: true,
+		}).Create(&row).Error; err != nil {
+			return nil, &apiError{err: err}
+		}
+		kept = true
+		out = staged(row)
+	}
+	for _, old := range existing {
+		a.uploadStagingCache.DeletePinned(old.StageKey)
+	}
+	return out, nil
+}
+
+// retirePart hands a superseded part's message to the delayed cleanup, which
+// only deletes it if no file references it.
+func (a *apiService) retirePart(ctx context.Context, userID int64, uploadID string, partNo int) error {
+	return a.db.WithContext(ctx).Model(&models.Upload{}).
+		Where("user_id = ? AND upload_id = ? AND part_no = ?", userID, uploadID, partNo).
+		Update("upload_id", "orphan:"+uploadID).Error
+}
+
+func (a *apiService) resolveUploadChannel(ctx context.Context, userID int64) (int64, error) {
+	channelID, err := a.channelManager.CurrentChannel(ctx, userID)
+	if err != nil && !errors.Is(err, tgc.ErrNoDefaultChannel) {
+		return 0, err
+	}
+	if errors.Is(err, tgc.ErrNoDefaultChannel) || (a.cnf.TG.AutoChannelCreate && a.channelManager.ChannelLimitReached(channelID)) {
+		return a.channelManager.CreateNewChannel(ctx, "", userID, true)
+	}
+	return channelID, nil
+}
+
+// uploadSession is everything the server holds for one upload id. rows has one
+// entry per part; a part already on Telegram wins over its staged copy.
+type uploadSession struct {
+	rows   []models.Upload
+	stages []models.UploadStage
+}
+
+func (a *apiService) loadUploadSession(ctx context.Context, userID int64, uploadID string) (uploadSession, error) {
+	var s uploadSession
+	if err := a.db.WithContext(ctx).Where("upload_id = ? AND user_id = ?", uploadID, userID).
+		Order("part_no").Find(&s.rows).Error; err != nil {
+		return s, err
+	}
+	stages, err := a.cachedUploadStages(ctx, userID, uploadID)
+	if err != nil {
+		return s, err
+	}
+	s.stages = stages
+	for _, stage := range stages {
+		if slices.ContainsFunc(s.rows, func(row models.Upload) bool { return row.PartNo == stage.PartNo }) {
+			continue
+		}
+		s.rows = append(s.rows, models.Upload{
+			UploadId: stage.UploadId, UserId: stage.UserId, Name: stage.Name, PartNo: stage.PartNo,
+			ChannelId: stage.ChannelId, Size: stage.Size, BlockHashes: stage.BlockHashes,
+		})
+	}
+	sort.SliceStable(s.rows, func(i, j int) bool { return s.rows[i].PartNo < s.rows[j].PartNo })
+	return s, nil
+}
+
+// plainSize checks that the parts are exactly 1..n and returns the size of the
+// file they add up to.
+func (s uploadSession) plainSize() (int64, error) {
+	var total int64
+	for i, row := range s.rows {
+		if row.PartNo != i+1 {
+			return 0, fmt.Errorf("upload session is incomplete: expected part %d, found %d", i+1, row.PartNo)
+		}
+		size := row.Size
+		if row.Encrypted {
+			var err error
+			if size, err = crypt.DecryptedSize(row.Size); err != nil {
+				return 0, fmt.Errorf("upload session has an invalid encrypted part %d", row.PartNo)
+			}
+		}
+		total += size
+	}
+	return total, nil
+}
+
+// retireEncryptedSession clears a session whose sizes cannot add up. A client
+// that resumes an encrypted upload by the listed (ciphertext) sizes skips
+// plaintext, so the only safe retry is from the start.
+func (a *apiService) retireMismatched(ctx context.Context, userID int64, uploadID string, s uploadSession) {
+	if !slices.ContainsFunc(s.rows, func(row models.Upload) bool { return row.Encrypted }) {
+		return
+	}
+	for _, row := range s.rows {
+		if err := a.retirePart(ctx, userID, uploadID, row.PartNo); err != nil {
+			logging.FromContext(ctx).Warn("upload.retire_failed", zap.Error(err))
+		}
+	}
+}
+
+// materializeStagedUploads sends the parts that are only staged to Telegram, a
+// few at a time, all into one channel. Each part is recorded as soon as it is
+// sent, so a restart or failure resumes where it stopped.
+func (a *apiService) materializeStagedUploads(ctx context.Context, userID int64, uploadID, fileName string, uploads []models.Upload) ([]models.Upload, error) {
+	var stages []models.UploadStage
+	if err := a.db.WithContext(ctx).Where("user_id = ? AND upload_id = ?", userID, uploadID).Find(&stages).Error; err != nil {
+		return nil, err
+	}
+	stageKeys := make(map[int]string, len(stages))
+	for _, stage := range stages {
+		stageKeys[stage.PartNo] = stage.StageKey
+	}
+
+	var channelID int64
+	for _, upload := range uploads {
+		if upload.PartId == 0 {
+			continue
+		}
+		if channelID != 0 && channelID != upload.ChannelId {
+			return nil, errors.New("upload session spans two channels; upload the file again")
+		}
+		channelID = upload.ChannelId
+	}
+	for _, upload := range uploads {
+		if channelID == 0 {
+			channelID = upload.ChannelId
+		}
+	}
+	if channelID == 0 {
+		var err error
+		if channelID, err = a.resolveUploadChannel(ctx, userID); err != nil {
+			return nil, err
+		}
+	}
+
+	parallel := a.cnf.TG.Uploads.CommitParallel
+	if parallel <= 0 {
+		parallel = defaultCommitParallel
+	}
+	group, groupCtx := errgroup.WithContext(ctx)
+	group.SetLimit(parallel)
+	for i := range uploads {
+		if uploads[i].PartId != 0 {
+			continue
+		}
+		upload := &uploads[i]
+		group.Go(func() error {
+			if err := groupCtx.Err(); err != nil {
+				return err
+			}
+			entry, ok := a.uploadStagingCache.OpenPinned(stageKeys[upload.PartNo])
+			if !ok {
+				return fmt.Errorf("staged upload part %d is missing; retry the part upload", upload.PartNo)
+			}
+			defer entry.Close()
+			part, err := a.UploadsUpload(context.WithValue(ctx, uploadStageMaterializationKey{}, true),
+				&api.UploadsUploadReqWithContentType{
+					ContentType: "application/octet-stream",
+					Content:     api.UploadsUploadReq{Data: entry},
+				}, api.UploadsUploadParams{
+					ID: uploadID, ContentLength: upload.Size,
+					PartName: upload.Name, FileName: fileName, PartNo: upload.PartNo,
+					ChannelId: api.NewOptInt64(channelID),
+					Encrypted: api.NewOptBool(false), Hashing: api.NewOptBool(true),
+				})
+			if err != nil {
+				return fmt.Errorf("send part %d to Telegram: %w", upload.PartNo, err)
+			}
+			upload.PartId, upload.ChannelId, upload.Size = part.PartId, part.ChannelId, part.Size
+			// The message exists now, so this must be recorded even if the
+			// rest of the commit is being cancelled.
+			if err := a.db.WithContext(context.WithoutCancel(ctx)).
+				Where("user_id = ? AND upload_id = ? AND part_no = ?", userID, uploadID, upload.PartNo).
+				Delete(&models.UploadStage{}).Error; err != nil {
+				return err
+			}
+			a.uploadStagingCache.DeletePinned(stageKeys[upload.PartNo])
+			return nil
+		})
+	}
+	// Parts already in flight finish and are recorded even if a sibling fails.
+	if err := group.Wait(); err != nil {
+		return nil, err
+	}
+	return uploads, nil
+}
+
+// replayCommitted returns the file an identical, already finished create
+// produced. It applies only when the server holds no new bytes for the session.
+func (a *apiService) replayCommitted(ctx context.Context, userID int64, req *api.FileCreate, parentID *string) (*models.File, error) {
+	for _, part := range req.Parts {
+		if part.ID > 0 && !isStagedPartID(part.ID) {
+			var commit models.UploadCommit
+			if err := a.db.WithContext(ctx).Where("user_id = ? AND upload_id = ?", userID, req.UploadId.Value).First(&commit).Error; err != nil {
+				if errors.Is(err, gorm.ErrRecordNotFound) {
+					return nil, nil
+				}
+				return nil, err
+			}
+			if !slices.ContainsFunc(commit.Parts, func(c models.CommittedPart) bool { return c.PartId == part.ID }) {
+				return nil, nil
+			}
+		}
+	}
+	committed, err := a.committedUploadFile(ctx, userID, req.UploadId.Value)
+	if err != nil || committed == nil {
+		return nil, err
+	}
+	if committed.Name != req.Name || (req.Size.Value != 0 && (committed.Size == nil || *committed.Size != req.Size.Value)) {
+		return nil, nil
+	}
+	if parentID != nil && (committed.ParentId == nil || *committed.ParentId != *parentID) {
+		return nil, nil
+	}
+	return committed, nil
+}
+
+// queueUnusedParts keeps the rows for messages the finished file does not use
+// (it was deduplicated onto another payload) so the cleanup job removes them.
+func queueUnusedParts(tx *gorm.DB, userID int64, uploadID, fileID string, channelID *int64, used []api.Part) error {
+	query := tx.Model(&models.Upload{}).Where("user_id = ? AND upload_id = ? AND part_id > 0", userID, uploadID)
+	if channelID != nil {
+		ids := make([]int, 0, len(used))
+		for _, part := range used {
+			ids = append(ids, part.ID)
+		}
+		if len(ids) > 0 {
+			query = query.Where("NOT (channel_id = ? AND part_id IN ?)", *channelID, ids)
+		}
+	}
+	return query.Update("upload_id", "orphan:"+fileID).Error
+}

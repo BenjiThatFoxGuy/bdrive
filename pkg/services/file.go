@@ -10,7 +10,6 @@ import (
 	"mime"
 	"net/http"
 	"path/filepath"
-	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -24,7 +23,6 @@ import (
 	"github.com/tgdrive/teldrive/internal/auth"
 	"github.com/tgdrive/teldrive/internal/cache"
 	"github.com/tgdrive/teldrive/internal/category"
-	"github.com/tgdrive/teldrive/internal/crypt"
 	"github.com/tgdrive/teldrive/internal/database"
 	"github.com/tgdrive/teldrive/internal/events"
 	"github.com/tgdrive/teldrive/internal/filecache"
@@ -116,6 +114,24 @@ func blockHashesCover(uploads []models.Upload, parts []api.Part) bool {
 	return true
 }
 
+func uploadID(fileIn *api.FileCreate) string { return fileIn.UploadId.Value }
+
+// rowsChannel is the channel holding the session's sent parts, or 0 if nothing
+// has been sent yet. A file cannot span channels.
+func rowsChannel(rows []models.Upload) (int64, error) {
+	var channel int64
+	for _, row := range rows {
+		if row.PartId <= 0 {
+			continue
+		}
+		if channel != 0 && channel != row.ChannelId {
+			return 0, errors.New("upload session spans two channels; upload the file again")
+		}
+		channel = row.ChannelId
+	}
+	return channel, nil
+}
+
 // validateStoredParts rejects descriptors that point at no Telegram message.
 // Saving one makes the file permanently unreadable.
 func validateStoredParts(parts *datatypes.JSONSlice[api.Part]) error {
@@ -123,7 +139,7 @@ func validateStoredParts(parts *datatypes.JSONSlice[api.Part]) error {
 		return nil
 	}
 	for i, part := range *parts {
-		if part.ID <= 0 {
+		if part.ID <= 0 || isStagedPartID(part.ID) {
 			return fmt.Errorf("part %d has not been stored in Telegram; upload it again", i+1)
 		}
 	}
@@ -216,14 +232,9 @@ func (a *apiService) FilesCategoryStats(ctx context.Context) ([]api.CategoryStat
 func (a *apiService) FilesCopy(ctx context.Context, req *api.FileCopy, params api.FilesCopyParams) (*api.File, error) {
 	userId := auth.GetUser(ctx)
 
-	client, cerr := tgc.AuthClient(ctx, &a.cnf.TG, auth.GetJWTUser(ctx).TgSession)
-	if cerr != nil {
-		return nil, &apiError{err: cerr}
-	}
-
 	var res []models.File
 
-	if err := a.db.Model(&models.File{}).Where("id = ?", params.ID).Find(&res).Error; err != nil {
+	if err := a.db.Model(&models.File{}).Where("id = ? AND user_id = ?", params.ID, userId).Find(&res).Error; err != nil {
 		return nil, &apiError{err: err}
 	}
 	if len(res) == 0 {
@@ -239,66 +250,86 @@ func (a *apiService) FilesCopy(ctx context.Context, req *api.FileCopy, params ap
 		return nil, &apiError{err: err}
 	}
 
-	err = tgc.RunWithAuth(ctx, client, "", func(ctx context.Context) error {
-
-		ids := utils.Map(*file.Parts, func(part api.Part) int { return part.ID })
-		messages, err := tgc.GetMessages(ctx, client.API(), ids, *file.ChannelId)
-
-		if err != nil {
-			return err
+	// Inline files live in the database and have no Telegram messages to copy.
+	var inline *models.FileMetadata
+	if file.Parts == nil || file.ChannelId == nil {
+		var meta models.FileMetadata
+		err := a.db.WithContext(ctx).Where("file_id = ? AND key = ?", file.ID, "inline_content").First(&meta).Error
+		switch {
+		case err == nil:
+			inline = &meta
+		case !errors.Is(err, gorm.ErrRecordNotFound):
+			return nil, &apiError{err: err}
+		case file.Size != nil && *file.Size > 0:
+			return nil, &apiError{err: models.ErrInvalidFile, code: 409}
 		}
-
-		channel, err := tgc.GetChannelById(ctx, client.API(), channelId)
-
+	}
+	if inline == nil && file.Parts != nil && file.ChannelId != nil {
+		client, err := a.clientPool.GetClient(ctx, userId, "", auth.GetJWTUser(ctx).TgSession)
 		if err != nil {
-			return err
+			return nil, &apiError{err: err}
 		}
-		for i, message := range messages {
-			item := message.(*tg.Message)
-			media := item.Media.(*tg.MessageMediaDocument)
-			document := media.Document.(*tg.Document)
+		err = func() error {
 
-			id, _ := client.RandInt64()
-			request := tg.MessagesSendMediaRequest{
-				Silent:   true,
-				Peer:     &tg.InputPeerChannel{ChannelID: channel.ChannelID, AccessHash: channel.AccessHash},
-				Media:    &tg.InputMediaDocument{ID: document.AsInput()},
-				RandomID: id,
-			}
-			res, err := client.API().MessagesSendMedia(ctx, &request)
+			ids := utils.Map(*file.Parts, func(part api.Part) int { return part.ID })
+			messages, err := tgc.GetMessages(ctx, client.API(), ids, *file.ChannelId)
 
 			if err != nil {
 				return err
 			}
 
-			updates := res.(*tg.Updates)
+			channel, err := tgc.GetChannelById(ctx, client.API(), channelId)
 
-			var msg *tg.Message
+			if err != nil {
+				return err
+			}
+			for i, message := range messages {
+				item := message.(*tg.Message)
+				media := item.Media.(*tg.MessageMediaDocument)
+				document := media.Document.(*tg.Document)
 
-			for _, update := range updates.Updates {
-				channelMsg, ok := update.(*tg.UpdateNewChannelMessage)
-				if ok {
-					msg = channelMsg.Message.(*tg.Message)
-					break
+				id, _ := client.RandInt64()
+				request := tg.MessagesSendMediaRequest{
+					Silent:   true,
+					Peer:     &tg.InputPeerChannel{ChannelID: channel.ChannelID, AccessHash: channel.AccessHash},
+					Media:    &tg.InputMediaDocument{ID: document.AsInput()},
+					RandomID: id,
+				}
+				res, err := client.API().MessagesSendMedia(ctx, &request)
+
+				if err != nil {
+					return err
 				}
 
-			}
-			p := api.Part{ID: msg.ID}
-			if (*file.Parts)[i].Salt.Value != "" {
-				p.Salt = (*file.Parts)[i].Salt
-			}
-			newIds = append(newIds, p)
+				updates := res.(*tg.Updates)
 
+				var msg *tg.Message
+
+				for _, update := range updates.Updates {
+					channelMsg, ok := update.(*tg.UpdateNewChannelMessage)
+					if ok {
+						msg = channelMsg.Message.(*tg.Message)
+						break
+					}
+
+				}
+				p := api.Part{ID: msg.ID}
+				if (*file.Parts)[i].Salt.Value != "" {
+					p.Salt = (*file.Parts)[i].Salt
+				}
+				newIds = append(newIds, p)
+
+			}
+			return nil
+		}()
+
+		if err != nil {
+			return nil, &apiError{err: err}
 		}
-		return nil
-	})
 
-	if err != nil {
-		return nil, &apiError{err: err}
-	}
-
-	if len(newIds) != len(*file.Parts) {
-		return nil, &apiError{err: errors.New("failed to copy all file parts")}
+		if file.Parts != nil && len(newIds) != len(*file.Parts) {
+			return nil, &apiError{err: errors.New("failed to copy all file parts")}
+		}
 	}
 
 	dbFile := models.File{}
@@ -312,7 +343,9 @@ func (a *apiService) FilesCopy(ctx context.Context, req *api.FileCopy, params ap
 	}
 	dbFile.UserId = userId
 	dbFile.Status = "active"
-	dbFile.ChannelId = &channelId
+	if inline == nil {
+		dbFile.ChannelId = &channelId
+	}
 	dbFile.Encrypted = file.Encrypted
 	dbFile.Category = file.Category
 	dbFile.Hash = file.Hash // Preserve hash during copy (content is identical)
@@ -341,9 +374,15 @@ func (a *apiService) FilesCopy(ctx context.Context, req *api.FileCopy, params ap
 		}
 		dbFile.ParentId = utils.Ptr(parentId)
 
-		return database.RetryTransientLock(ctx, database.DefaultLockRetryAttempts, func() error {
+		if err := database.RetryTransientLock(ctx, database.DefaultLockRetryAttempts, func() error {
 			return tx.Create(&dbFile).Error
-		})
+		}); err != nil {
+			return err
+		}
+		if inline != nil {
+			return tx.Create(&models.FileMetadata{FileID: dbFile.ID, Key: inline.Key, Value: inline.Value, TextValue: inline.TextValue}).Error
+		}
+		return nil
 	})
 	if err != nil {
 		return nil, &apiError{err: err}
@@ -359,6 +398,17 @@ func (a *apiService) FilesCopy(ctx context.Context, req *api.FileCopy, params ap
 }
 
 func (a *apiService) FilesCreate(ctx context.Context, fileIn *api.FileCreate) (*api.File, error) {
+	uploadID := fileIn.UploadId.Value
+	if fileIn.Type != api.FileCreateTypeFile || uploadID == "" {
+		return a.filesCreate(ctx, fileIn)
+	}
+	request := fmt.Sprintf("create|%s|%s|%s|%d", fileIn.Name, fileIn.ParentId.Value, fileIn.Path.Value, fileIn.Size.Value)
+	return a.commits.run(ctx, sessionKey(auth.GetUser(ctx), uploadID), request, a.commitWait(), func(ctx context.Context) (*api.File, error) {
+		return a.filesCreate(ctx, fileIn)
+	})
+}
+
+func (a *apiService) filesCreate(ctx context.Context, fileIn *api.FileCreate) (*api.File, error) {
 	userId := auth.GetUser(ctx)
 
 	var (
@@ -423,59 +473,31 @@ func (a *apiService) FilesCreate(ctx context.Context, fileIn *api.FileCreate) (*
 		fileDB.MimeType = "drive/folder"
 		fileDB.Parts = nil
 	case api.FileCreateTypeFile:
-		// Idempotent replay of a durably accepted session returns the pending
-		// file instead of enqueueing the same upload twice.
+		// A retry of a create that already finished gets the same file back.
 		if fileIn.UploadId.Value != "" {
-			var pendingJob models.UploadFinalization
-			err := a.db.WithContext(ctx).
-				Where("user_id = ? AND upload_id = ? AND status <> ?", userId, fileIn.UploadId.Value, "completed").
-				First(&pendingJob).Error
-			if err == nil {
-				var pendingFile models.File
-				if err := a.db.WithContext(ctx).Where("id = ? AND user_id = ?", pendingJob.FileId, userId).First(&pendingFile).Error; err != nil {
-					return nil, &apiError{err: err}
-				}
-				return mapper.ToFileOut(pendingFile), nil
-			}
-			if !errors.Is(err, gorm.ErrRecordNotFound) {
+			session, err := a.loadUploadSession(ctx, userId, fileIn.UploadId.Value)
+			if err != nil {
 				return nil, &apiError{err: err}
 			}
-		}
-
-		// Idempotent replay: if this session was already committed to an
-		// active file and has no live parts, return that file instead of a
-		// 409. A 409 makes the client retry the whole upload, which is what
-		// duplicates the messages in the Telegram storage channel.
-		if fileIn.UploadId.Value != "" && len(fileIn.Parts) == 0 {
-			committed, cerr := a.committedUploadFile(ctx, userId, fileIn.UploadId.Value)
-			if cerr != nil {
-				return nil, &apiError{err: cerr}
-			}
-			if committed != nil && (fileIn.Size.Value == 0 || (committed.Size != nil && *committed.Size == fileIn.Size.Value)) {
-				var live []models.Upload
-				if err := a.db.WithContext(ctx).
-					Where("upload_id = ? AND user_id = ?", fileIn.UploadId.Value, userId).
-					Order("part_no").Find(&live).Error; err != nil {
+			residue := len(session.stages) == 0 && !uploadPartsAreContiguous(session.rows)
+			if len(session.rows) == 0 || residue {
+				committed, err := a.replayCommitted(ctx, userId, fileIn, fileDB.ParentId)
+				if err != nil {
 					return nil, &apiError{err: err}
 				}
-				// No live rows is a plain replay. Malformed rows - duplicate
-				// part numbers left by late retries of a part POST - are
-				// replay residue too: they can never form a valid session and
-				// would fail validation with 409 on every retry.
-				if len(live) == 0 || !uploadPartsAreContiguous(live) {
-					if len(live) > 0 {
-						if err := a.retireStaleUploadSession(ctx, userId, fileIn.UploadId.Value); err != nil {
+				if committed != nil {
+					for _, row := range session.rows {
+						if err := a.retirePart(ctx, userId, fileIn.UploadId.Value, row.PartNo); err != nil {
 							return nil, &apiError{err: err}
 						}
 					}
 					logging.FromContext(ctx).Info("files.create.replay",
-						zap.String("upload_id", fileIn.UploadId.Value),
-						zap.String("file_id", committed.ID))
+						zap.String("upload_id", fileIn.UploadId.Value), zap.String("file_id", committed.ID))
 					return mapper.ToFileOut(*committed), nil
 				}
 			}
 		}
-		if fileIn.ChannelId.Value == 0 {
+		if fileIn.ChannelId.Value == 0 && uploadID(fileIn) == "" {
 			channelId, err = a.channelManager.CurrentChannel(ctx, userId)
 			if err != nil {
 				return nil, &apiError{err: err}
@@ -487,64 +509,43 @@ func (a *apiService) FilesCreate(ctx context.Context, fileIn *api.FileCreate) (*
 		fileDB.MimeType = fileIn.MimeType.Value
 		fileDB.Category = utils.Ptr(string(category.GetCategory(fileIn.Name)))
 
-		// Load the upload session whenever the client names one, even if it also
-		// sent the parts list explicitly. The rows carry the per-part block hashes
-		// recorded during upload, which are what makes the tree hash below cheap.
+		// The server's own session rows decide the parts, sizes and channel.
+		// What a client lists is only used when the server holds no session.
 		if fileIn.UploadId.Value != "" {
 			uploadId = fileIn.UploadId.Value
-			// Fetch parts from uploads table. Scoped to the caller: upload_id is a
-			// client-computed value, so an unscoped lookup would let anyone who
-			// supplies someone else's id commit their parts - and their block
-			// hashes - into a file of their own.
-			if err := a.db.Where("upload_id = ? AND user_id = ?", uploadId, userId).Order("part_no").Find(&uploads).Error; err != nil {
-				return nil, &apiError{err: err}
-			}
-			stages, err = a.cachedUploadStages(ctx, userId, uploadId)
+			session, err := a.loadUploadSession(ctx, userId, uploadId)
 			if err != nil {
 				return nil, &apiError{err: err}
 			}
-			for _, stage := range stages {
-				uploads = append(uploads, models.Upload{
-					UploadId: stage.UploadId, UserId: stage.UserId, Name: stage.Name,
-					PartNo: stage.PartNo, PartId: 0, ChannelId: stage.ChannelId,
-					Size: stage.Size, Encrypted: stage.Encrypted, Salt: stage.Salt,
-					BlockHashes: stage.BlockHashes,
-				})
-			}
-			sort.Slice(uploads, func(i, j int) bool { return uploads[i].PartNo < uploads[j].PartNo })
+			uploads, stages = session.rows, session.stages
 
-			// Validate that staged and materialized parts are a complete session.
-			for _, upload := range uploads {
-				if upload.PartId < 0 {
-					return nil, &apiError{err: errors.New("invalid part: negative part_id"), code: 400}
+			if len(uploads) == 0 {
+				if fileIn.Size.Value > 0 && (len(fileIn.Parts) == 0 || isStagedPartID(fileIn.Parts[0].ID) || fileIn.Parts[0].ID <= 0) {
+					return nil, &apiError{err: errors.New("upload session has no parts; upload may still be in progress"), code: 409}
 				}
-			}
-
-			// Reject a create whose upload session has no parts for a non-zero file.
-			if len(uploads) == 0 && fileIn.Size.Value > 0 {
-				return nil, &apiError{err: errors.New("upload session has no parts; upload may still be in progress"), code: 409}
-			}
-
-			// Verify part numbers are contiguous from 1 and their sizes sum to
-			// the declared file size. A gap means a part upload failed silently;
-			// a size mismatch means partial upload or a stale session.
-			if len(uploads) > 0 {
-				var partsTotal int64
-				for i, upload := range uploads {
-					if upload.PartNo != i+1 {
-						return nil, &apiError{err: fmt.Errorf("upload session is incomplete: expected part %d, found %d", i+1, upload.PartNo), code: 409}
-					}
-					partsTotal += upload.Size
+			} else {
+				total, err := session.plainSize()
+				if err != nil {
+					return nil, &apiError{err: err, code: 409}
 				}
-				if fileIn.Size.Value > 0 && partsTotal != fileIn.Size.Value && !(uploads[0].Encrypted && partsTotal > fileIn.Size.Value) {
-					return nil, &apiError{err: fmt.Errorf("upload size mismatch: parts total %d, declared %d", partsTotal, fileIn.Size.Value), code: 409}
+				if fileIn.Size.Value > 0 && total != fileIn.Size.Value {
+					a.retireMismatched(ctx, userId, uploadId, session)
+					return nil, &apiError{err: fmt.Errorf("upload size mismatch: parts total %d, declared %d", total, fileIn.Size.Value), code: 409}
+				}
+				channel, err := rowsChannel(uploads)
+				if err != nil {
+					return nil, &apiError{err: err, code: 409}
+				}
+				if channel != 0 {
+					channelId = channel
+					fileDB.ChannelId = &channelId
 				}
 			}
 		}
 
 		// Handle parts - either from direct input or fetch by uploadId
 		var parts []api.Part
-		if len(fileIn.Parts) > 0 {
+		if len(uploads) == 0 {
 			parts = fileIn.Parts
 		} else {
 			// Convert uploads to parts
@@ -631,6 +632,11 @@ func (a *apiService) FilesCreate(ctx context.Context, fileIn *api.FileCreate) (*
 				materializedParts = append(materializedParts, api.Part{ID: upload.PartId, Salt: api.NewOptString(upload.Salt)})
 			}
 			fileDB.Parts = utils.Ptr(datatypes.NewJSONSlice(mapParts(materializedParts)))
+			channel, err := rowsChannel(uploads)
+			if err != nil {
+				return nil, &apiError{err: err, code: 409}
+			}
+			fileDB.ChannelId = &channel
 		}
 	}
 
@@ -677,6 +683,7 @@ func (a *apiService) FilesCreate(ctx context.Context, fileIn *api.FileCreate) (*
 					updated_at = EXCLUDED.updated_at,
 					channel_id = EXCLUDED.channel_id,
 					status = EXCLUDED.status,
+					upload_state = NULL,
 					hash = EXCLUDED.hash,
 					referenced_file_id = EXCLUDED.referenced_file_id
 				RETURNING *
@@ -703,7 +710,20 @@ func (a *apiService) FilesCreate(ctx context.Context, fileIn *api.FileCreate) (*
 		// This runs inside the file-creation transaction, so a failed create
 		// never records a commit.
 		if uploadId != "" {
-			if err := recordUploadCommit(tx, userId, uploadId, fileDB.ID, fileIn.Size.Value, uploads); err != nil {
+			committed := uploads
+			if fileDB.ReferencedFileId != nil {
+				// Deduplicated: the messages just listed are not the file's.
+				committed = nil
+			}
+			if err := recordUploadCommit(tx, userId, uploadId, fileDB.ID, fileIn.Size.Value, committed); err != nil {
+				return err
+			}
+			if fileDB.Parts != nil {
+				if err := queueUnusedParts(tx, userId, uploadId, fileDB.ID, fileDB.ChannelId, *fileDB.Parts); err != nil {
+					return err
+				}
+			}
+			if err := tx.Where("upload_id = ? AND user_id = ?", uploadId, userId).Delete(&models.UploadFinalization{}).Error; err != nil {
 				return err
 			}
 			if err := tx.Where("upload_id = ? AND user_id = ?", uploadId, userId).Delete(&models.Upload{}).Error; err != nil {
@@ -1727,6 +1747,16 @@ func (a *apiService) FilesSuggestShareCode(ctx context.Context, params api.Files
 }
 
 func (a *apiService) FilesUpdate(ctx context.Context, req *api.FileUpdate, params api.FilesUpdateParams) (*api.File, error) {
+	if req.UploadId.Value == "" {
+		return a.filesUpdate(ctx, req, params)
+	}
+	request := fmt.Sprintf("update|%s|%d", params.ID, req.Size.Value)
+	return a.commits.run(ctx, sessionKey(auth.GetUser(ctx), req.UploadId.Value), request, a.commitWait(), func(ctx context.Context) (*api.File, error) {
+		return a.filesUpdate(ctx, req, params)
+	})
+}
+
+func (a *apiService) filesUpdate(ctx context.Context, req *api.FileUpdate, params api.FilesUpdateParams) (*api.File, error) {
 
 	userId := auth.GetUser(ctx)
 
@@ -1738,23 +1768,11 @@ func (a *apiService) FilesUpdate(ctx context.Context, req *api.FileUpdate, param
 
 	if req.UploadId.IsSet() && req.UploadId.Value != "" {
 		uploadId = req.UploadId.Value
-		// Scoped to the caller - see the matching lookup in FilesCreate.
-		if err := a.db.Where("upload_id = ? AND user_id = ?", uploadId, userId).Order("part_no").Find(&uploads).Error; err != nil {
-			return nil, &apiError{err: err}
-		}
-		var err error
-		stages, err = a.cachedUploadStages(ctx, userId, uploadId)
+		session, err := a.loadUploadSession(ctx, userId, uploadId)
 		if err != nil {
 			return nil, &apiError{err: err}
 		}
-		for _, stage := range stages {
-			uploads = append(uploads, models.Upload{
-				UploadId: stage.UploadId, UserId: stage.UserId, Name: stage.Name,
-				PartNo: stage.PartNo, ChannelId: stage.ChannelId, Size: stage.Size,
-				Encrypted: stage.Encrypted, Salt: stage.Salt, BlockHashes: stage.BlockHashes,
-			})
-		}
-		sort.Slice(uploads, func(i, j int) bool { return uploads[i].PartNo < uploads[j].PartNo })
+		uploads, stages = session.rows, session.stages
 		if len(uploads) == 0 && (!req.Size.IsSet() || req.Size.Value > 0) {
 			committed, err := a.committedUploadFile(ctx, userId, uploadId)
 			if err != nil {
@@ -1765,30 +1783,28 @@ func (a *apiService) FilesUpdate(ctx context.Context, req *api.FileUpdate, param
 			}
 			return nil, &apiError{err: errors.New("upload session has no parts; upload may still be in progress"), code: 409}
 		}
-		var totalSize int64
-		for i, u := range uploads {
-			if u.PartNo != i+1 || u.PartId < 0 || u.Size <= 0 {
-				return nil, &apiError{err: errors.New("upload session is incomplete or invalid"), code: 409}
-			}
-			partSize := u.Size
-			if u.Encrypted {
-				var err error
-				partSize, err = crypt.DecryptedSize(u.Size)
-				if err != nil || partSize <= 0 {
-					return nil, &apiError{err: models.ErrInvalidFile, code: 409}
-				}
-			}
-			req.Parts = append(req.Parts, api.Part{
-				ID:   u.PartId,
-				Salt: api.NewOptString(u.Salt),
-			})
-			totalSize += partSize
+		total, err := session.plainSize()
+		if err != nil {
+			return nil, &apiError{err: err, code: 409}
 		}
-		if req.Size.IsSet() && req.Size.Value > 0 && req.Size.Value != totalSize {
+		if req.Size.IsSet() && req.Size.Value > 0 && req.Size.Value != total {
+			a.retireMismatched(ctx, userId, uploadId, session)
 			return nil, &apiError{err: errors.New("upload size mismatch"), code: 409}
 		}
 		if req.Size.Value == 0 {
-			req.Size.SetTo(totalSize)
+			req.Size.SetTo(total)
+		}
+		// The session decides the parts, not whatever the client listed.
+		req.Parts = make([]api.Part, 0, len(uploads))
+		for _, u := range uploads {
+			req.Parts = append(req.Parts, api.Part{ID: u.PartId, Salt: api.NewOptString(u.Salt)})
+		}
+		channel, err := rowsChannel(uploads)
+		if err != nil {
+			return nil, &apiError{err: err, code: 409}
+		}
+		if channel != 0 {
+			req.ChannelId.SetTo(channel)
 		}
 	}
 
@@ -1879,6 +1895,11 @@ func (a *apiService) FilesUpdate(ctx context.Context, req *api.FileUpdate, param
 				req.Parts = append(req.Parts, api.Part{ID: upload.PartId, Salt: api.NewOptString(upload.Salt)})
 			}
 			updateDb.Parts = utils.Ptr(datatypes.NewJSONSlice(mapParts(req.Parts)))
+			channel, err := rowsChannel(uploads)
+			if err != nil {
+				return nil, &apiError{err: err, code: 409}
+			}
+			updateDb.ChannelId = &channel
 		}
 	}
 
@@ -1957,13 +1978,26 @@ func (a *apiService) FilesUpdate(ctx context.Context, req *api.FileUpdate, param
 		// request regenerates it from the new bytes.
 		if isContentUpdate {
 			tx.Where("file_id = ?", params.ID).Delete(&models.Thumbnail{})
+			// New content replaces any inline copy, which would win on reads.
+			if err := tx.Where("file_id = ? AND key = ?", params.ID, "inline_content").Delete(&models.FileMetadata{}).Error; err != nil {
+				return err
+			}
 		}
 
 		// Updates need the same replay snapshot as creates. Otherwise a lost
 		// PATCH response forces the next retry to reupload healthy content.
 		if uploadId != "" {
-			if err := recordUploadCommit(tx, userId, uploadId, params.ID, req.Size.Value, uploads); err != nil {
+			committed := uploads
+			if updateDb.ReferencedFileId != nil {
+				committed = nil
+			}
+			if err := recordUploadCommit(tx, userId, uploadId, params.ID, req.Size.Value, committed); err != nil {
 				return err
+			}
+			if updateDb.Parts != nil {
+				if err := queueUnusedParts(tx, userId, uploadId, params.ID, updateDb.ChannelId, *updateDb.Parts); err != nil {
+					return err
+				}
 			}
 			if err := tx.Where("upload_id = ? AND user_id = ?", uploadId, userId).Delete(&models.Upload{}).Error; err != nil {
 				return err
