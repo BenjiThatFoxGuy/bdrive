@@ -59,6 +59,10 @@ type apiService struct {
 	activity  *activity.Tracker
 	commits   commitJobs
 	botNames  sync.Map // map[int64]string
+	// botNameFailed remembers when a username lookup last failed, per bot id.
+	botNameFailed sync.Map
+	// lookupBotName replaces the Telegram username lookup in tests.
+	lookupBotName func(context.Context, int64, string) (string, error)
 	// materializeParts replaces the Telegram transport for staged parts in tests.
 	materializeParts func(context.Context, int64, string, string, []models.Upload) ([]models.Upload, error)
 	// uploadStagingCache holds incoming unencrypted parts until dedup or

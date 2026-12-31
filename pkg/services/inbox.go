@@ -40,6 +40,7 @@ const (
 	inboxStateClash = "conflict"
 	inboxStateSave  = "saving"
 	inboxStateFail  = "failed"
+	inboxStateIdle  = "idle" // a /start message waiting for its button
 )
 
 type intakeKey struct{}
@@ -97,6 +98,9 @@ type inboxItem struct {
 	State    string      `json:"state"`
 	Clash    string      `json:"clash,omitempty"` // "keep" or "replace"
 	Created  time.Time   `json:"created"`
+	// Pin marks the folder browser opened from /start: it chooses where every
+	// later file goes and carries no files.
+	Pin bool `json:"pin,omitempty"`
 }
 
 type inbox struct {
@@ -191,7 +195,7 @@ func (in *inbox) resume(ctx context.Context) {
 		switch {
 		case item.State == inboxStateSave:
 			in.start(ctx, item)
-		case time.Since(item.Created) > inboxItemTTL:
+		case !item.Pin && time.Since(item.Created) > inboxItemTTL:
 			in.drop(ctx, item.ID)
 		}
 	}
@@ -309,6 +313,73 @@ func (in *inbox) data(item *inboxItem, action string) string {
 	return "ib:" + item.ID + ":" + action
 }
 
+func (in *inbox) pinKey(userID int64) string {
+	return fmt.Sprintf("inbox:pin:%d", userID)
+}
+
+// pinned is the folder files go to without asking, if one is set.
+func (in *inbox) pinned(ctx context.Context, userID int64) string {
+	return string(in.kvGet(ctx, in.pinKey(userID)))
+}
+
+func (in *inbox) unpin(ctx context.Context, userID int64) {
+	in.a.db.WithContext(ctx).Where("key = ?", in.pinKey(userID)).Delete(&tgstorage.KeyValue{})
+}
+
+// home is the /start message: what happens to files, and a button to change it.
+func (in *inbox) home(ctx context.Context, item *inboxItem) (string, [][]inboxButton) {
+	text, label := "send me a file and i'll ask which folder it goes in.", "📁 pick a folder"
+	if pin := in.pinned(ctx, item.Peer.UserID); pin != "" {
+		if _, ok := in.folder(ctx, item.Peer.UserID, pin); ok {
+			text = "send me a file and it goes straight to " + in.folderPath(ctx, item.Peer.UserID, pin) + "."
+			label = "📁 change folder"
+		}
+	}
+	return text + "\nphotos need to be sent as files.", [][]inboxButton{{{label, in.data(item, "browse")}}}
+}
+
+// welcome answers /start. Only the newest one keeps a working button.
+func (in *inbox) welcome(ctx context.Context, peer inboxPeer) {
+	for _, old := range in.items(ctx) {
+		if old.Pin && old.Peer.UserID == peer.UserID {
+			in.drop(ctx, old.ID)
+		}
+	}
+	item, err := newInboxItem(peer)
+	if err != nil {
+		return
+	}
+	item.Pin, item.State = true, inboxStateIdle
+	text, keyboard := in.home(ctx, item)
+	if item.StatusID, err = in.tr.Send(ctx, peer, text, keyboard); err != nil {
+		in.log(ctx).Error("inbox.send_failed", zap.Error(err))
+		return
+	}
+	if err := in.put(ctx, item); err != nil {
+		in.log(ctx).Error("inbox.save_item_failed", zap.Error(err))
+	}
+}
+
+// showHome turns a folder browser back into the /start message.
+func (in *inbox) showHome(ctx context.Context, item *inboxItem) {
+	item.State = inboxStateIdle
+	if err := in.put(ctx, item); err != nil {
+		in.log(ctx).Error("inbox.save_item_failed", zap.Error(err))
+	}
+	text, keyboard := in.home(ctx, item)
+	if err := in.tr.Edit(ctx, item.Peer, item.StatusID, text, keyboard); err != nil {
+		in.log(ctx).Warn("inbox.edit_failed", zap.Error(err))
+	}
+}
+
+func newInboxItem(peer inboxPeer) (*inboxItem, error) {
+	id := make([]byte, 4)
+	if _, err := rand.Read(id); err != nil {
+		return nil, err
+	}
+	return &inboxItem{ID: hex.EncodeToString(id), Peer: peer, State: inboxStatePick, Created: time.Now().UTC()}, nil
+}
+
 // picker renders the folder browser and records which folders it offered.
 func (in *inbox) picker(ctx context.Context, item *inboxItem) (string, [][]inboxButton, error) {
 	userID := item.Peer.UserID
@@ -357,6 +428,14 @@ func (in *inbox) picker(ctx context.Context, item *inboxItem) (string, [][]inbox
 	if len(nav) > 0 {
 		keyboard = append(keyboard, nav)
 	}
+	if item.Pin {
+		keyboard = append(keyboard, []inboxButton{{"📌 always save here", in.data(item, "pin")}})
+		if in.pinned(ctx, userID) != "" {
+			keyboard = append(keyboard, []inboxButton{{"ask me each time", in.data(item, "unpin")}})
+		}
+		keyboard = append(keyboard, []inboxButton{{"✖ close", in.data(item, "cancel")}})
+		return "where should everything you send me go?\n\nhere: " + in.folderPath(ctx, userID, item.FolderID), keyboard, nil
+	}
 	keyboard = append(keyboard, []inboxButton{{"✅ save here", in.data(item, "save")}})
 	tail := []inboxButton{{"✖ cancel", in.data(item, "cancel")}}
 	if len(item.Files) == 1 {
@@ -399,21 +478,30 @@ func (in *inbox) offer(ctx context.Context, peer inboxPeer, files []inboxFile) {
 		files[i].Name = freeName(files[i].Name, func(n string) bool { return names[n] })
 		names[files[i].Name] = true
 	}
-	id := make([]byte, 4)
-	if _, err := rand.Read(id); err != nil {
+	item, err := newInboxItem(peer)
+	if err != nil {
 		return
 	}
-	item := &inboxItem{ID: hex.EncodeToString(id), Peer: peer, Files: files, State: inboxStatePick, Created: time.Now().UTC()}
+	item.Files = files
 	item.FolderID = string(in.kvGet(ctx, in.lastKey(peer.UserID)))
 
 	in.mu.Lock()
 	defer in.mu.Unlock()
+	note := ""
+	if pin := in.pinned(ctx, peer.UserID); pin != "" {
+		if _, ok := in.folder(ctx, peer.UserID, pin); ok {
+			in.saveStraight(ctx, item, pin)
+			return
+		}
+		in.unpin(ctx, peer.UserID)
+		note = "your default folder is gone, so pick one.\n\n"
+	}
 	text, keyboard, err := in.picker(ctx, item)
 	if err != nil {
 		_, _ = in.tr.Send(ctx, peer, "couldn't list folders: "+err.Error(), nil)
 		return
 	}
-	if item.StatusID, err = in.tr.Send(ctx, peer, text, keyboard); err != nil {
+	if item.StatusID, err = in.tr.Send(ctx, peer, note+text, keyboard); err != nil {
 		in.log(ctx).Error("inbox.send_failed", zap.Error(err))
 		return
 	}
@@ -422,7 +510,25 @@ func (in *inbox) offer(ctx context.Context, peer inboxPeer, files []inboxFile) {
 	}
 }
 
-// text handles a plain message: a new name, or a hint.
+// saveStraight saves into the pinned folder. A taken name still asks.
+func (in *inbox) saveStraight(ctx context.Context, item *inboxItem, folderID string) {
+	item.FolderID = folderID
+	var err error
+	text := batchTitle(item.Files) + "\n\nsaving to " + in.folderPath(ctx, item.Peer.UserID, folderID)
+	if item.StatusID, err = in.tr.Send(ctx, item.Peer, text, nil); err != nil {
+		in.log(ctx).Error("inbox.send_failed", zap.Error(err))
+		return
+	}
+	if err := in.put(ctx, item); err != nil {
+		in.log(ctx).Error("inbox.save_item_failed", zap.Error(err))
+		return
+	}
+	if problem := in.confirm(ctx, item); problem != "" {
+		in.show(ctx, item) // leaves a keyboard to try again from
+	}
+}
+
+// text handles a plain message: a new name, or anything else (/start).
 func (in *inbox) text(ctx context.Context, peer inboxPeer, text string) {
 	if !in.allowed(ctx, peer.UserID) {
 		return
@@ -448,7 +554,7 @@ func (in *inbox) text(ctx context.Context, peer inboxPeer, text string) {
 			return
 		}
 	}
-	_, _ = in.tr.Send(ctx, peer, "send me a file and i'll ask which folder it goes in. photos need to be sent as files.", nil)
+	in.welcome(ctx, peer)
 }
 
 // tap handles a keyboard button and returns the toast to show.
@@ -461,7 +567,7 @@ func (in *inbox) tap(ctx context.Context, userID int64, data string) string {
 	defer in.mu.Unlock()
 	item := in.get(ctx, userID, parts[1])
 	if item == nil {
-		return "that one is gone, send the file again"
+		return "that one is gone, send /start or the file again"
 	}
 	action := parts[2]
 	if item.State == inboxStateSave {
@@ -470,6 +576,30 @@ func (in *inbox) tap(ctx context.Context, userID int64, data string) string {
 	switch {
 	case action == "noop":
 		return ""
+	case item.Pin && action == "browse":
+		item.State, item.Page = inboxStatePick, 0
+		if pin := in.pinned(ctx, userID); pin != "" {
+			item.FolderID = pin
+		}
+	case item.Pin && item.State != inboxStatePick:
+		return ""
+	case item.Pin && action == "cancel":
+		in.showHome(ctx, item)
+		return ""
+	case item.Pin && action == "unpin":
+		in.unpin(ctx, userID)
+		in.showHome(ctx, item)
+		return ""
+	case item.Pin && action == "pin":
+		if _, ok := in.folder(ctx, userID, item.FolderID); !ok {
+			in.show(ctx, item)
+			return "that folder is gone"
+		}
+		if err := in.kvPut(ctx, in.pinKey(userID), []byte(item.FolderID)); err != nil {
+			return "couldn't save that"
+		}
+		in.showHome(ctx, item)
+		return "done"
 	case action == "cancel":
 		in.drop(ctx, item.ID)
 		_ = in.tr.Edit(ctx, item.Peer, item.StatusID, "cancelled", nil)
@@ -513,7 +643,7 @@ func (in *inbox) tap(ctx context.Context, userID int64, data string) string {
 		_ = in.tr.Edit(ctx, item.Peer, item.StatusID, "send me the new name for "+item.Files[0].Name,
 			[][]inboxButton{{{"↩ back", in.data(item, "back")}}})
 		return ""
-	case action == "save":
+	case action == "save" && !item.Pin:
 		return in.confirm(ctx, item)
 	default:
 		return ""
