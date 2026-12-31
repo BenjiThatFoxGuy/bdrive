@@ -350,7 +350,7 @@ func (a *apiService) materializeStagedUploads(ctx context.Context, userID int64,
 			// The message exists now, so this must be recorded even if the
 			// rest of the commit is being cancelled.
 			if err := a.db.WithContext(context.WithoutCancel(ctx)).
-				Where("user_id = ? AND upload_id = ? AND part_no = ?", userID, uploadID, upload.PartNo).
+				Where("user_id = ? AND upload_id = ? AND stage_key = ?", userID, uploadID, stageKeys[upload.PartNo]).
 				Delete(&models.UploadStage{}).Error; err != nil {
 				return err
 			}
@@ -393,6 +393,19 @@ func (a *apiService) replayCommitted(ctx context.Context, userID int64, req *api
 		return nil, nil
 	}
 	return committed, nil
+}
+
+// deleteStages drops exactly the staged parts a commit loaded. A part re-sent
+// while it was running has a new key and stays for the next one.
+func deleteStages(tx *gorm.DB, userID int64, uploadID string, stages []models.UploadStage) error {
+	if len(stages) == 0 {
+		return nil
+	}
+	keys := make([]string, len(stages))
+	for i, stage := range stages {
+		keys[i] = stage.StageKey
+	}
+	return tx.Where("user_id = ? AND upload_id = ? AND stage_key IN ?", userID, uploadID, keys).Delete(&models.UploadStage{}).Error
 }
 
 // queueUnusedParts keeps the rows for messages the finished file does not use

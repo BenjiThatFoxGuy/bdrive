@@ -541,6 +541,13 @@ func (a *apiService) filesCreate(ctx context.Context, fileIn *api.FileCreate) (*
 					fileDB.ChannelId = &channelId
 				}
 			}
+			// No session to take a channel from (an empty file).
+			if len(uploads) == 0 && channelId == 0 {
+				if channelId, err = a.resolveUploadChannel(ctx, userId); err != nil {
+					return nil, &apiError{err: err}
+				}
+				fileDB.ChannelId = &channelId
+			}
 		}
 
 		// Handle parts - either from direct input or fetch by uploadId
@@ -729,7 +736,7 @@ func (a *apiService) filesCreate(ctx context.Context, fileIn *api.FileCreate) (*
 			if err := tx.Where("upload_id = ? AND user_id = ?", uploadId, userId).Delete(&models.Upload{}).Error; err != nil {
 				return err
 			}
-			if err := tx.Where("upload_id = ? AND user_id = ?", uploadId, userId).Delete(&models.UploadStage{}).Error; err != nil {
+			if err := deleteStages(tx, userId, uploadId, stages); err != nil {
 				return err
 			}
 		}
@@ -2002,7 +2009,7 @@ func (a *apiService) filesUpdate(ctx context.Context, req *api.FileUpdate, param
 			if err := tx.Where("upload_id = ? AND user_id = ?", uploadId, userId).Delete(&models.Upload{}).Error; err != nil {
 				return err
 			}
-			if err := tx.Where("upload_id = ? AND user_id = ?", uploadId, userId).Delete(&models.UploadStage{}).Error; err != nil {
+			if err := deleteStages(tx, userId, uploadId, stages); err != nil {
 				return err
 			}
 		}
