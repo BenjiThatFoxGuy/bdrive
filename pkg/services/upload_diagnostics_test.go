@@ -32,10 +32,10 @@ func TestDiscardStopsTheCommitAndBlocksNewOnes(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("the running commit was not cancelled")
 	}
-	require.Eventually(t, func() bool { return !jobs.busy("7|s") }, time.Second, time.Millisecond)
 	_, err = jobs.run(context.Background(), "7|s", "create", time.Second, slow)
 	require.ErrorIs(t, err, errDiscarding)
 	release()
+	require.False(t, jobs.busy("7|s"), "release waits for the cancelled job")
 
 	// Nothing stale is left behind for the next upload with this id.
 	require.Empty(t, jobs.statuses(7))

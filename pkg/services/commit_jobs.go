@@ -209,13 +209,19 @@ func (c *commitJobs) discard(session string) (release func()) {
 		c.ditching = map[string]bool{}
 	}
 	c.ditching[session] = true
+	var stopping []chan struct{}
 	for k, job := range c.running {
 		if strings.HasPrefix(k, session+"|") {
 			job.cancel()
+			stopping = append(stopping, job.done)
 		}
 	}
 	c.mu.Unlock()
 	return func() {
+		// A cancelled job records its outcome before done closes: forget it after.
+		for _, done := range stopping {
+			<-done
+		}
 		c.mu.Lock()
 		defer c.mu.Unlock()
 		delete(c.ditching, session)
