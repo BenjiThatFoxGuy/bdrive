@@ -26,6 +26,7 @@ import (
 	"go.uber.org/zap"
 	"golang.org/x/sync/errgroup"
 	"gorm.io/datatypes"
+	"gorm.io/gorm/clause"
 )
 
 const (
@@ -33,6 +34,8 @@ const (
 	inboxBatchWait    = 1500 * time.Millisecond
 	inboxHashChunk    = 1024 * 1024
 	inboxHashParallel = 4
+	inboxNameTimeout  = 15 * time.Second
+	inboxNameRetry    = 10 * time.Minute
 )
 
 type inboxConfig struct {
@@ -519,13 +522,74 @@ func (a *apiService) inboxBots(ctx context.Context, userID int64) ([]inboxBot, e
 	if err := a.db.WithContext(ctx).Where("user_id = ?", userID).Order("token").Find(&bots).Error; err != nil {
 		return nil, err
 	}
-	peers := tgstorage.NewPeerStorage(a.db, cache.KeyPeer(userID))
-	out := make([]inboxBot, 0, len(bots))
-	for _, bot := range bots {
+	out := make([]inboxBot, len(bots))
+	var group errgroup.Group
+	group.SetLimit(4)
+	lookupCtx, cancel := context.WithTimeout(ctx, inboxNameTimeout)
+	defer cancel()
+	for i, bot := range bots {
 		id := botIDFromToken(bot.BotId, bot.Token)
-		out = append(out, inboxBot{BotID: id, UserName: knownBotUsername(ctx, peers, id)})
+		out[i] = inboxBot{BotID: id}
+		group.Go(func() error {
+			out[i].UserName = a.resolveBotName(lookupCtx, userID, id, bot.Token)
+			return nil
+		})
 	}
+	_ = group.Wait()
 	return out, nil
+}
+
+// resolveBotName returns a bot's username, asking Telegram the first time. An empty
+// answer is not asked again for a while, so a dead token cannot slow every load.
+func (a *apiService) resolveBotName(ctx context.Context, userID, botID int64, token string) string {
+	if name, ok := a.botNames.Load(botID); ok {
+		return name.(string)
+	}
+	key := fmt.Sprintf("botname:%d", botID)
+	name := knownBotUsername(ctx, tgstorage.NewPeerStorage(a.db, cache.KeyPeer(userID)), botID)
+	if name == "" {
+		var rows []tgstorage.KeyValue
+		if err := a.db.WithContext(ctx).Where("key = ?", key).Limit(1).Find(&rows).Error; err == nil && len(rows) == 1 {
+			name = string(rows[0].Value)
+		}
+	}
+	if name == "" {
+		if failed, ok := a.botNameFailed.Load(botID); ok && time.Since(failed.(time.Time)) < inboxNameRetry {
+			return ""
+		}
+		lookup := a.lookupBotName
+		if lookup == nil {
+			lookup = a.askBotName
+		}
+		var err error
+		if name, err = lookup(ctx, userID, token); err != nil || name == "" {
+			logging.FromContext(ctx).Warn("inbox.bot_name_failed", zap.Int64("bot_id", botID), zap.Error(err))
+			a.botNameFailed.Store(botID, time.Now())
+			return ""
+		}
+		if err := a.db.WithContext(ctx).Clauses(clause.OnConflict{
+			Columns:   []clause.Column{{Name: "key"}},
+			DoUpdates: clause.AssignmentColumns([]string{"value"}),
+		}).Create(&tgstorage.KeyValue{Key: key, Value: []byte(name)}).Error; err != nil {
+			logging.FromContext(ctx).Warn("inbox.bot_name_not_saved", zap.Error(err))
+		}
+	}
+	a.botNames.Store(botID, name)
+	return name
+}
+
+func (a *apiService) askBotName(ctx context.Context, userID int64, token string) (string, error) {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	client, err := a.clientPool.GetClient(ctx, userID, token)
+	if err != nil {
+		return "", err
+	}
+	self, err := client.Self(ctx)
+	if err != nil {
+		return "", err
+	}
+	return self.Username, nil
 }
 
 func (a *apiService) writeInboxSettings(w http.ResponseWriter, r *http.Request) {

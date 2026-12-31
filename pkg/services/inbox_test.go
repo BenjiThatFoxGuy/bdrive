@@ -232,7 +232,12 @@ func TestBotInboxSetting(t *testing.T) {
 	a, user := in.a, inboxTestPeer().UserID
 	a.inbox = newInboxRunner()
 	a.cnf.JWT.Secret = "test-secret"
-	for _, q := range []string{"DELETE FROM teldrive.bots", "DELETE FROM teldrive.sessions", "DELETE FROM teldrive.instance_settings"} {
+	lookups := 0
+	a.lookupBotName = func(context.Context, int64, string) (string, error) {
+		lookups++
+		return "drop_bot", nil
+	}
+	for _, q := range []string{"DELETE FROM teldrive.bots", "DELETE FROM teldrive.sessions", "DELETE FROM teldrive.instance_settings", "DELETE FROM teldrive.kv WHERE key LIKE 'botname:%'"} {
 		require.NoError(t, a.db.Exec(q).Error)
 	}
 	t.Cleanup(func() {
@@ -264,6 +269,46 @@ func TestBotInboxSetting(t *testing.T) {
 	require.Equal(t, http.StatusOK, code, body)
 	code, body = call(http.MethodGet, "", token)
 	require.Equal(t, http.StatusOK, code, body)
-	assert.JSONEq(t, `{"botId":42,"status":"connecting","bots":[{"botId":42,"userName":""}]}`, body)
+	assert.JSONEq(t, `{"botId":42,"status":"connecting","bots":[{"botId":42,"userName":"drop_bot"}]}`, body)
 	assert.NotContains(t, body, "secret", "tokens stay on the server")
+	assert.Equal(t, 1, lookups, "a name is asked for once")
+}
+
+func TestBotInboxDefaultFolder(t *testing.T) {
+	in, fake, docs := newTestInbox(t)
+	ctx := context.Background()
+
+	in.text(ctx, inboxTestPeer(), "/start")
+	tapInbox(t, in, fake, "pick a folder")
+	tapInbox(t, in, fake, "docs")
+	tapInbox(t, in, fake, "always save here")
+	assert.Contains(t, fake.texts[len(fake.texts)-1], "straight to /docs")
+
+	// A file is saved with no button pressed.
+	sendToInbox(in, "a.txt")
+	in.wg.Wait()
+	require.Contains(t, inboxRows(t, in, docs.ID), "a.txt")
+	assert.Contains(t, fake.texts[len(fake.texts)-1], "✅ saved to /docs")
+
+	// A taken name is still asked about, never overwritten.
+	sendToInbox(in, "a.txt")
+	in.wg.Wait()
+	assert.Len(t, inboxRows(t, in, docs.ID), 1)
+	fake.button(t, "keep both")
+
+	// Turning it off asks again.
+	in.text(ctx, inboxTestPeer(), "/start")
+	tapInbox(t, in, fake, "change folder")
+	tapInbox(t, in, fake, "ask me each time")
+	sendToInbox(in, "b.txt")
+	in.wg.Wait()
+	assert.NotContains(t, inboxRows(t, in, docs.ID), "b.txt")
+	fake.button(t, "save here")
+
+	// A default folder that was deleted falls back to asking.
+	require.NoError(t, in.kvPut(ctx, in.pinKey(inboxTestPeer().UserID), []byte(docs.ID)))
+	require.NoError(t, in.a.db.Model(docs).Update("status", "pending_deletion").Error)
+	sendToInbox(in, "c.txt")
+	in.wg.Wait()
+	assert.Contains(t, fake.texts[len(fake.texts)-1], "default folder is gone")
 }
