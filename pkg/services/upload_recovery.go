@@ -64,7 +64,7 @@ func (a *apiService) handleStuckUploads(w http.ResponseWriter, r *http.Request) 
 	}
 	userId := auth.GetUser(ctx)
 
-	var sessions []stuckSession
+	sessions := []stuckSession{}
 
 	// 1. Active finalizations (not completed, not abandoned).
 	type finRow struct {
