@@ -54,6 +54,8 @@ type apiService struct {
 	// file does not go back to Telegram. Nil when disabled.
 	fileCache *filecache.Cache
 	activity  *activity.Tracker
+	// materializeParts replaces the Telegram transport for staged parts in tests.
+	materializeParts func(context.Context, int64, string, string, []models.Upload) ([]models.Upload, error)
 	// uploadStagingCache holds incoming unencrypted parts until dedup or
 	// materialization is decided. Unlike fileCache, it is always enabled.
 	uploadStagingCache *filecache.Cache

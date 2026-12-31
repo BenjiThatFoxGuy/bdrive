@@ -116,6 +116,27 @@ func blockHashesCover(uploads []models.Upload, parts []api.Part) bool {
 	return true
 }
 
+// validateStoredParts rejects descriptors that point at no Telegram message.
+// Saving one makes the file permanently unreadable.
+func validateStoredParts(parts *datatypes.JSONSlice[api.Part]) error {
+	if parts == nil {
+		return nil
+	}
+	for i, part := range *parts {
+		if part.ID <= 0 {
+			return fmt.Errorf("part %d has not been stored in Telegram; upload it again", i+1)
+		}
+	}
+	return nil
+}
+
+func (a *apiService) materialize(ctx context.Context, userID int64, uploadID, fileName string, uploads []models.Upload) ([]models.Upload, error) {
+	if a.materializeParts != nil {
+		return a.materializeParts(ctx, userID, uploadID, fileName, uploads)
+	}
+	return a.materializeStagedUploads(ctx, userID, uploadID, fileName, uploads)
+}
+
 // FindDeduplicateFile finds an existing file with the same hash for a user
 // Returns the file if found, or nil if not found
 // Only considers non-encrypted files and active status
@@ -601,7 +622,7 @@ func (a *apiService) FilesCreate(ctx context.Context, fileIn *api.FileCreate) (*
 			fileDB.ChannelId = duplicate.ChannelId
 		} else {
 			var err error
-			uploads, err = a.materializeStagedUploads(ctx, userId, uploadId, fileIn.Name, uploads)
+			uploads, err = a.materialize(ctx, userId, uploadId, fileIn.Name, uploads)
 			if err != nil {
 				return nil, &apiError{err: err}
 			}
@@ -610,6 +631,12 @@ func (a *apiService) FilesCreate(ctx context.Context, fileIn *api.FileCreate) (*
 				materializedParts = append(materializedParts, api.Part{ID: upload.PartId, Salt: api.NewOptString(upload.Salt)})
 			}
 			fileDB.Parts = utils.Ptr(datatypes.NewJSONSlice(mapParts(materializedParts)))
+		}
+	}
+
+	if fileDB.Type == string(api.FileTypeFile) {
+		if err := validateStoredParts(fileDB.Parts); err != nil {
+			return nil, &apiError{err: err, code: http.StatusConflict}
 		}
 	}
 
@@ -1715,7 +1742,8 @@ func (a *apiService) FilesUpdate(ctx context.Context, req *api.FileUpdate, param
 		if err := a.db.Where("upload_id = ? AND user_id = ?", uploadId, userId).Order("part_no").Find(&uploads).Error; err != nil {
 			return nil, &apiError{err: err}
 		}
-		stages, err := a.cachedUploadStages(ctx, userId, uploadId)
+		var err error
+		stages, err = a.cachedUploadStages(ctx, userId, uploadId)
 		if err != nil {
 			return nil, &apiError{err: err}
 		}
@@ -1808,6 +1836,7 @@ func (a *apiService) FilesUpdate(ctx context.Context, req *api.FileUpdate, param
 	// before materializing any part in Telegram. This mirrors FilesCreate and
 	// prevents PATCH retries from creating a second physical copy.
 	if uploadId != "" && len(stages) > 0 {
+		var duplicate *models.File
 		if blockHashesCover(uploads, req.Parts) {
 			var allBlockHashes []byte
 			for _, upload := range uploads {
@@ -1823,7 +1852,6 @@ func (a *apiService) FilesUpdate(ctx context.Context, req *api.FileUpdate, param
 			if req.Encrypted.IsSet() {
 				encrypted = req.Encrypted.Value
 			}
-			var duplicate *models.File
 			if !encrypted {
 				var err error
 				duplicate, err = a.findReadableDuplicate(ctx, a.db.WithContext(ctx), userId, treeHash, current.ID)
@@ -1831,23 +1859,31 @@ func (a *apiService) FilesUpdate(ctx context.Context, req *api.FileUpdate, param
 					return nil, &apiError{err: err}
 				}
 			}
-			if duplicate != nil {
-				updateDb.ReferencedFileId = utils.Ptr(duplicate.ID)
-				updateDb.Parts = duplicate.Parts
-				updateDb.ChannelId = duplicate.ChannelId
-			} else {
-				var err error
-				uploads, err = a.materializeStagedUploads(ctx, userId, uploadId, req.Name.Value, uploads)
-				if err != nil {
-					return nil, &apiError{err: err}
-				}
-				req.Parts = make([]api.Part, 0, len(uploads))
-				for _, upload := range uploads {
-					req.Parts = append(req.Parts, api.Part{ID: upload.PartId, Salt: api.NewOptString(upload.Salt)})
-				}
-				updateDb.Parts = utils.Ptr(datatypes.NewJSONSlice(mapParts(req.Parts)))
-			}
 		}
+		if duplicate != nil {
+			updateDb.ReferencedFileId = utils.Ptr(duplicate.ID)
+			updateDb.Parts = duplicate.Parts
+			updateDb.ChannelId = duplicate.ChannelId
+		} else {
+			// Refuse before sending anything to Telegram if the target is not ours.
+			if err := a.db.Where("id = ? AND user_id = ?", params.ID, userId).First(&models.File{}).Error; err != nil {
+				return nil, &apiError{err: err, code: http.StatusNotFound}
+			}
+			var err error
+			uploads, err = a.materialize(ctx, userId, uploadId, req.Name.Value, uploads)
+			if err != nil {
+				return nil, &apiError{err: err}
+			}
+			req.Parts = make([]api.Part, 0, len(uploads))
+			for _, upload := range uploads {
+				req.Parts = append(req.Parts, api.Part{ID: upload.PartId, Salt: api.NewOptString(upload.Salt)})
+			}
+			updateDb.Parts = utils.Ptr(datatypes.NewJSONSlice(mapParts(req.Parts)))
+		}
+	}
+
+	if err := validateStoredParts(updateDb.Parts); err != nil {
+		return nil, &apiError{err: err, code: http.StatusConflict}
 	}
 
 	// Use transaction for atomic update
@@ -1855,7 +1891,7 @@ func (a *apiService) FilesUpdate(ctx context.Context, req *api.FileUpdate, param
 	err := a.db.Transaction(func(tx *gorm.DB) error {
 		// Fetch current file to check if it's a deduplicated copy (ReferencedFileId is set)
 		var currentFile models.File
-		if err := tx.Where("id = ?", params.ID).First(&currentFile).Error; err != nil {
+		if err := tx.Where("id = ? AND user_id = ?", params.ID, userId).First(&currentFile).Error; err != nil {
 			return err
 		}
 
