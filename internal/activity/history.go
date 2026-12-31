@@ -81,13 +81,12 @@ func (t *Tracker) Recent(userID int64) []Operation {
 // remember must be called with the lock held. Streams, thumbnails and staged
 // parts are too frequent to be worth listing unless they fail.
 func (t *Tracker) remember(op Operation, cause error) {
-	if errors.Is(cause, context.Canceled) {
+	// A quiet operation's failure is reported by the one it belongs to.
+	if op.Quiet || errors.Is(cause, context.Canceled) {
 		return
 	}
 	if cause == nil {
 		switch {
-		case op.Quiet:
-			return
 		case op.Kind == "upload-commit", op.Kind == "download", op.Kind == "zip-download":
 		case op.Kind == "upload-part" && op.Telegram != nil:
 		default:
