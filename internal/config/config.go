@@ -180,6 +180,7 @@ type JWTConfig struct {
 	Secret       string        `validate:"required" default:"" description:"JWT signing secret key"`
 	SessionTime  time.Duration `default:"30d" description:"JWT token validity duration"`
 	AllowedUsers []string      `default:"" description:"List of allowed usernames"`
+	AdminUsers   []string      `default:"" description:"Usernames that may change instance-wide settings; empty means the first user who signed up"`
 }
 
 type DBPool struct {

@@ -43,6 +43,8 @@ jwt:
   session-time: "30d"
   secret: ""
   allowed-users: []
+  # Who may change server-wide settings. Empty: the first user who signed up.
+  admin-users: []
 
 log:
   file: ""
@@ -105,4 +107,7 @@ tg:
     encryption-key: ""
     max-retries: 10
     retention: "7d"
+    # How long a create waits for Telegram before asking the client to retry.
+    commit-wait: 80s
+    commit-parallel: 4
     threads: 8
