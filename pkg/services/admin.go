@@ -30,7 +30,7 @@ func (a *apiService) isAdmin(ctx context.Context, userID int64) (bool, error) {
 		return users[0].UserId == userID, nil
 	}
 	return slices.ContainsFunc(a.cnf.JWT.AdminUsers, func(name string) bool {
-		return strings.EqualFold(strings.TrimPrefix(strings.TrimSpace(name), "@"), users[0].UserName)
+		return users[0].UserName != "" && strings.EqualFold(strings.TrimPrefix(strings.TrimSpace(name), "@"), users[0].UserName)
 	}), nil
 }
 

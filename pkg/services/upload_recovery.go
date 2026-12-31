@@ -30,6 +30,8 @@ import (
 func (a *apiService) UploadRecoveryRouter() http.Handler {
 	r := chi.NewRouter()
 	r.Get("/stuck", a.handleStuckUploads)
+	r.Get("/catalogue", a.handleCatalogue)
+	r.Post("/catalogue", a.handleCatalogue)
 	r.Get("/{uploadId}/download", a.handleDownloadStaged)
 	r.Post("/{uploadId}/retry", a.handleRetryUpload)
 	r.Post("/{uploadId}/abandon", a.handleAbandonUpload)

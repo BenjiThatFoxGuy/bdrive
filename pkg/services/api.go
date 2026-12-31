@@ -48,6 +48,8 @@ type apiService struct {
 	// lookupFileParts overrides only the Telegram transport for payload checks.
 	// nil uses the uncached production lookup.
 	lookupFileParts func(context.Context, *models.File) ([]types.Part, error)
+	// Optional transport seam for full, uncached recovery reads.
+	repairHash func(context.Context, *models.File) (string, error)
 	// zipSlots caps how many archives stream at once. nil when the limit is
 	// disabled.
 	zipSlots chan struct{}
