@@ -41,9 +41,9 @@ func TestBulkOperations(t *testing.T) {
 	const fileCount = 20
 	var fileIDs []string
 	for i := 0; i < fileCount; i++ {
-		file, err := service.FilesCreate(ctx, &api.File{
+		file, err := service.FilesCreate(ctx, &api.FileCreate{
 			Name:      fmt.Sprintf("bulk_file_%d.txt", i),
-			Type:      api.FileTypeFile,
+			Type:      api.FileCreateTypeFile,
 			Size:      api.NewOptInt64(100),
 			MimeType:  api.NewOptString("text/plain"),
 			Path:      api.NewOptString("/"),
@@ -55,9 +55,9 @@ func TestBulkOperations(t *testing.T) {
 	}
 
 	// Create a folder to move into
-	folder, err := service.FilesCreate(ctx, &api.File{
+	folder, err := service.FilesCreate(ctx, &api.FileCreate{
 		Name: "BulkFolder",
-		Type: api.FileTypeFolder,
+		Type: api.FileCreateTypeFolder,
 		Path: api.NewOptString("/"),
 	})
 	require.NoError(t, err)
@@ -102,25 +102,25 @@ func TestNestedStructuresAndCascade(t *testing.T) {
 
 	// Structure: /A/B/file.txt
 	// 1. Create A
-	folderA, err := service.FilesCreate(ctx, &api.File{
+	folderA, err := service.FilesCreate(ctx, &api.FileCreate{
 		Name: "A",
-		Type: api.FileTypeFolder,
+		Type: api.FileCreateTypeFolder,
 		Path: api.NewOptString("/"),
 	})
 	require.NoError(t, err)
 
 	// 2. Create B inside A
-	folderB, err := service.FilesCreate(ctx, &api.File{
+	folderB, err := service.FilesCreate(ctx, &api.FileCreate{
 		Name:     "B",
-		Type:     api.FileTypeFolder,
+		Type:     api.FileCreateTypeFolder,
 		ParentId: api.NewOptString(folderA.ID.Value),
 	})
 	require.NoError(t, err)
 
 	// 3. Create File inside B
-	file, err := service.FilesCreate(ctx, &api.File{
+	file, err := service.FilesCreate(ctx, &api.FileCreate{
 		Name:      "deep_file.txt",
-		Type:      api.FileTypeFile,
+		Type:      api.FileCreateTypeFile,
 		Size:      api.NewOptInt64(50),
 		MimeType:  api.NewOptString("text/plain"),
 		ParentId:  api.NewOptString(folderB.ID.Value),
@@ -182,9 +182,9 @@ func TestEdgeCases(t *testing.T) {
 
 	// 1. Create Duplicate File Name in Root (Should Overwrite/Update)
 	name := "duplicate.txt"
-	file1, err := service.FilesCreate(ctx, &api.File{
+	file1, err := service.FilesCreate(ctx, &api.FileCreate{
 		Name:      name,
-		Type:      api.FileTypeFile,
+		Type:      api.FileCreateTypeFile,
 		Size:      api.NewOptInt64(10),
 		MimeType:  api.NewOptString("text/plain"),
 		Path:      api.NewOptString("/"),
@@ -194,9 +194,9 @@ func TestEdgeCases(t *testing.T) {
 	require.NoError(t, err)
 
 	// Sleep to ensure updated_at changes if needed, but test is fast.
-	file2, err := service.FilesCreate(ctx, &api.File{
+	file2, err := service.FilesCreate(ctx, &api.FileCreate{
 		Name:      name,
-		Type:      api.FileTypeFile,
+		Type:      api.FileCreateTypeFile,
 		Size:      api.NewOptInt64(20), // Different size
 		MimeType:  api.NewOptString("text/plain"),
 		Path:      api.NewOptString("/"),
@@ -223,9 +223,9 @@ func TestEdgeCases(t *testing.T) {
 	require.NoError(t, err) // Should succeed doing nothing or updating timestamp
 
 	// 3. Move Folder into Itself (Cycle)
-	folder, err := service.FilesCreate(ctx, &api.File{
+	folder, err := service.FilesCreate(ctx, &api.FileCreate{
 		Name: "CycleFolder",
-		Type: api.FileTypeFolder,
+		Type: api.FileCreateTypeFolder,
 		Path: api.NewOptString("/"),
 	})
 	require.NoError(t, err)
