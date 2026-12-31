@@ -46,6 +46,7 @@ func isOSMetadataFile(name string) bool {
 	switch lower {
 	case ".ds_store",
 		"desktop.ini",
+		".directory",
 		"thumbs.db",
 		"icon\r",
 		".spotlight-v100",

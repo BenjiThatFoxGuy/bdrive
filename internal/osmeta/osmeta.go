@@ -104,7 +104,7 @@ func ParseDesktopINI(data []byte) (*DesktopINI, error) {
 	ini := &DesktopINI{Sections: make(map[string]map[string]string)}
 	currentSection := ""
 
-	for _, line := range strings.Split(string(data), "\n") {
+	for _, line := range strings.Split(DecodeText(data), "\n") {
 		line = strings.TrimSpace(line)
 		if line == "" || strings.HasPrefix(line, ";") {
 			continue
