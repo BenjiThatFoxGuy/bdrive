@@ -3,6 +3,7 @@ package services
 import (
 	"errors"
 	"fmt"
+	"github.com/google/uuid"
 	"math"
 	"strings"
 	"time"
@@ -17,7 +18,9 @@ import (
 )
 
 type fileQueryBuilder struct {
-	db *gorm.DB
+	// folderID is the folder a plain listing resolved to.
+	folderID string
+	db       *gorm.DB
 }
 
 type fileResponse struct {
@@ -63,10 +66,14 @@ func (afb *fileQueryBuilder) execute(filesQuery *api.FilesListParams, userId int
 		return *file
 	})
 
-	return &api.FileList{Items: files,
-		Meta: api.Meta{Count: count,
-			TotalPages:  int(math.Ceil(float64(count) / float64(filesQuery.Limit.Value))),
-			CurrentPage: filesQuery.Page.Value}}, nil
+	meta := api.Meta{Count: count,
+		TotalPages:  int(math.Ceil(float64(count) / float64(filesQuery.Limit.Value))),
+		CurrentPage: filesQuery.Page.Value}
+	if err := afb.addThumbnails(files, &meta, userId); err != nil {
+		return nil, &apiError{err: err}
+	}
+
+	return &api.FileList{Items: files, Meta: meta}, nil
 }
 
 func (afb *fileQueryBuilder) applyListFilters(query *gorm.DB, filesQuery *api.FilesListParams, userId int64) *gorm.DB {
@@ -79,10 +86,12 @@ func (afb *fileQueryBuilder) applyListFilters(query *gorm.DB, filesQuery *api.Fi
 			query = query.Where("parent_id IS NULL")
 		} else {
 			query = query.Where("parent_id = ?", *id)
+			afb.folderID = *id
 		}
 	}
 	if filesQuery.ParentId.Value != "" {
 		query = query.Where("parent_id = ?", filesQuery.ParentId.Value)
+		afb.folderID = filesQuery.ParentId.Value
 	}
 	return query
 }
@@ -300,4 +309,39 @@ func getOrderOperation(filesQuery *api.FilesListParams) string {
 			return "<"
 		}
 	}
+}
+
+// addThumbnails fills in folder thumbnails and marks the files written for them.
+func (afb *fileQueryBuilder) addThumbnails(files []api.File, meta *api.Meta, userID int64) error {
+	var folderIDs, fileIDs []string
+	for _, f := range files {
+		if f.Type == api.FileTypeFolder {
+			folderIDs = append(folderIDs, f.ID.Value)
+		} else {
+			fileIDs = append(fileIDs, f.ID.Value)
+		}
+	}
+	if _, err := uuid.Parse(afb.folderID); err == nil {
+		folderIDs = append(folderIDs, afb.folderID)
+	}
+	thumbs, err := folderThumbnails(afb.db, userID, folderIDs)
+	if err != nil {
+		return err
+	}
+	generated, err := generatedFiles(afb.db, fileIDs)
+	if err != nil {
+		return err
+	}
+	for i := range files {
+		if thumb, ok := thumbs[files[i].ID.Value]; ok {
+			files[i].Thumbnail = api.NewOptFolderThumbnail(thumb)
+		}
+		if generated[files[i].ID.Value] {
+			files[i].Generated = api.NewOptBool(true)
+		}
+	}
+	if thumb, ok := thumbs[afb.folderID]; ok {
+		meta.FolderThumbnail = api.NewOptFolderThumbnail(thumb)
+	}
+	return nil
 }
