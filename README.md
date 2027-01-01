@@ -84,8 +84,6 @@ This section tracks functional changes made in this fork relative to [tgdrive/te
 
 ### Fixes to Teldrive's own bugs
 
-- **Fixed: PDF previews.** PDFs were loaded through a third-party host, `pdfview.pages.dev`, which stopped resolving. PDF.js now ships inside the web UI. ([bdrive-ui#b77ec9d](https://github.com/BenjiThatFoxGuy/bdrive-ui/commit/b77ec9d))
-
 - **Fixed: incomplete uploads could be saved as files.** A file could be created from a partial upload, leaving it unreadable. The server now checks that every part is there first. ([bdrive#e91ac61](https://github.com/BenjiThatFoxGuy/bdrive/commit/e91ac61))
 
 - **Fixed: failed upload parts counted as done.** The web UI now retries a failed part instead of treating it as uploaded. ([bdrive-ui#d1b9edb](https://github.com/BenjiThatFoxGuy/bdrive-ui/commit/d1b9edb))
