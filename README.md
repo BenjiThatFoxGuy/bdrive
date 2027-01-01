@@ -42,8 +42,6 @@ This section tracks functional changes made in this fork relative to [tgdrive/te
 
 ### Browsing, downloading and sharing
 
-- **Added: "Download as Zip".** Download multiple files or whole folders as a single zip, from your own drive or from a share. The server streams it, so the archive is never buffered in memory. ([bdrive#54ccb53](https://github.com/BenjiThatFoxGuy/bdrive/commit/54ccb53c8b382d44b910164071b0a95540df4e34), [bdrive-ui#599cd66](https://github.com/BenjiThatFoxGuy/bdrive-ui/commit/599cd66e15b39c24c471e5f02d3e2e3809828828))
-
 - **Added: short share links.** Shares can have short custom codes, each with its own direct-link and zip policy, optionally served from a separate short domain. ([bdrive#2c58f51](https://github.com/BenjiThatFoxGuy/bdrive/commit/2c58f51), [bdrive-ui#abab7e4](https://github.com/BenjiThatFoxGuy/bdrive-ui/commit/abab7e4))
 
 - **Added: "Show in Folder".** From search or recent results, jump to the file's actual folder with the file selected. ([bdrive#fab018d](https://github.com/BenjiThatFoxGuy/bdrive/commit/fab018d279302b69c577fa8900cee960febb45e3), [bdrive-ui#919b941](https://github.com/BenjiThatFoxGuy/bdrive-ui/commit/919b9415923daed23d42db05e63109926b4712e0), [bdrive-ui#7c20baa](https://github.com/BenjiThatFoxGuy/bdrive-ui/commit/7c20baaa3e127bf35cbbe25ec446e369b29036db))
