@@ -80,7 +80,7 @@ This section tracks functional changes made in this fork relative to [tgdrive/te
 
 - **Added: bot token cleanup.** One button finds and removes dead bot tokens, and keeps the ones that only failed temporarily. ([bdrive#8fb8e1f](https://github.com/BenjiThatFoxGuy/bdrive/commit/8fb8e1f), [bdrive-ui#3a30732](https://github.com/BenjiThatFoxGuy/bdrive-ui/commit/3a30732))
 
-- **Added: API keys.** Create keys for scripts and clients in your account settings, with last-used details for each. ([bdrive#93f6048](https://github.com/BenjiThatFoxGuy/bdrive/commit/93f6048), [bdrive-ui#d6be86a](https://github.com/BenjiThatFoxGuy/bdrive-ui/commit/d6be86a))
+- **Added: API keys.** Use a key in place of a session token (rclone, OpenList and so on), with best-effort compatibility. Unlike session tokens, keys are stable and don't expire, so revoke any you think has leaked. ([bdrive#93f6048](https://github.com/BenjiThatFoxGuy/bdrive/commit/93f6048), [bdrive-ui#d6be86a](https://github.com/BenjiThatFoxGuy/bdrive-ui/commit/d6be86a))
 
 ### Fixes to Teldrive's own bugs
 
