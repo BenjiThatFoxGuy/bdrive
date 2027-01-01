@@ -90,6 +90,7 @@ Whenever a release is tagged, bring the "Improvements Over Upstream Teldrive" se
 - List a feature once, as added. Never list fixes to the fork's own features.
 - List a fix only when the bug is in upstream's own code. If in doubt, leave it out or ask.
 - Describe what a user gets. No config flags, endpoints or implementation history.
+- When linking commits (here or in a changelog): for a frontend-only change, link only the `bdrive-ui` commit, never the backend bump commit used to get it built.
 
 ### bdrive-docs, when tagging a release
 Keep `bdrive-docs` in step with what is tagged: every tagged feature, with how to configure and use it, in a PR for review.
