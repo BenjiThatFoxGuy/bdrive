@@ -81,6 +81,16 @@ The project uses `task` (taskfile.yml) for build automation and standard Go tool
 3.  **Test:** Write unit tests for new logic, especially in `internal/` packages.
 4.  **Lint:** Run linter before committing.
 
-## 4. Documentation Upkeep After User-Facing Changes
+## 4. Documentation Upkeep
+
+### README, when tagging a release
+Whenever a release is tagged, bring the "Improvements Over Upstream Teldrive" section of `README.md` up to date with what the tag ships (backend here, frontend in `bdrive-ui`), in a PR for review.
+- Only list what is in a tagged release.
+- Compare against Teldrive 1.8.3, the version forked from. Check upstream before saying what 2.x has.
+- List a feature once, as added. Never list fixes to the fork's own features.
+- List a fix only when the bug is in upstream's own code. If in doubt, leave it out or ask.
+- Describe what a user gets. No config flags, endpoints or implementation history.
+
+### bdrive-docs, after user-facing changes
 Whenever a change fixes a bug, ships a feature, or alters behavior a user would notice (backend in this repo, or frontend in `bdrive-ui`):
 - **bdrive-docs:** Check whether `bdrive-docs` content (setup guides, feature docs, etc.) needs a matching update. Editing markdown/content there is in scope for this workflow. Building or deploying `bdrive-docs` is not — that is handled by a separate session with deploy credentials, so leave build/deploy/push steps to them unless explicitly told otherwise.
