@@ -92,6 +92,11 @@ Whenever a release is tagged, bring the "Improvements Over Upstream Teldrive" se
 - Describe what a user gets. No config flags, endpoints or implementation history.
 - When linking commits (here or in a changelog): for a frontend-only change, link only the `bdrive-ui` commit, never the backend bump commit used to get it built.
 
+### CHANGELOG.md
+- Add an entry under `Unreleased` as each user-visible change lands, whether it is backend or UI. At release time, rename that heading to the version and date.
+- Groups: Added, Changed, Fixed, Upgrade notes. One plain line per entry. Unlike the README, fixes to the fork's own features belong here.
+- Link commits as for the README: a frontend-only change links only the `bdrive-ui` commit.
+
 ### bdrive-docs, when tagging a release
 Keep `bdrive-docs` in step with what is tagged: every tagged feature, with how to configure and use it, in a PR for review.
 - Only document tagged work. The one thing that may run ahead is the API contract (`typespec/` and `openapi/`), which has to be merged first so nightlies build.
