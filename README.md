@@ -17,6 +17,10 @@ BDrive is a powerful utility that enables you to organise your telegram files an
 
 - **Enhanced Management Capabilities:** BDrive not only excels in speed but also offers an intuitive user interface for efficient file interaction which other tool lacks. Its compatibility with Rclone further enhances file management.
 
+> [!WARNING]
+> Use [bclone](https://github.com/BenjiThatFoxGuy/bclone) with BDrive. It is the only client guaranteed to be fully compatible with BDrive's changes.
+> OpenList has seemed to work fine so far, but with the deduplication and local file caching changes that is no longer as certain. A fork of OpenList, to bring compatibility up to spec and add some opinionated changes, is planned (TBD).
+
 > [!IMPORTANT]
 > BDrive functions as a wrapper over your Telegram account, simplifying file access. However, users must adhere to the limitations imposed by the Telegram API. BDrive is not responsible for any consequences arising from non-compliance with these API limits. You will be banned instantly if you misuse telegram API.
 
@@ -38,7 +42,7 @@ This section tracks functional changes made in this fork relative to [tgdrive/te
 
 - **Changed: uploading a file whose name already exists now prompts instead of failing.** Upstream aborted the upload with a duplicate-name error. BDrive asks per file whether to **Skip**, **Cancel**, **Overwrite** or **Rename**. ([bdrive-ui#3cb72ad](https://github.com/BenjiThatFoxGuy/bdrive-ui/commit/3cb72ad92c0afa80dc80c173dd5900901116f478))
 
-- **Added: OS metadata files stay out of Telegram.** `.DS_Store`, `._*` and `desktop.ini` files are stored in the database instead of taking up Telegram messages, and still appear to rclone mounts. ([bdrive#d530704](https://github.com/BenjiThatFoxGuy/bdrive/commit/d530704))
+- **Added: OS metadata files stay out of Telegram.** `.DS_Store`, `._*` and `desktop.ini` files are stored in the database instead of taking up Telegram messages, and still appear to bclone mounts. ([bdrive#d530704](https://github.com/BenjiThatFoxGuy/bdrive/commit/d530704))
 
 ### Browsing, downloading and sharing
 
@@ -46,7 +50,7 @@ This section tracks functional changes made in this fork relative to [tgdrive/te
 
 - **Added: "Show in Folder".** From search or recent results, jump to the file's actual folder with the file selected. ([bdrive#fab018d](https://github.com/BenjiThatFoxGuy/bdrive/commit/fab018d279302b69c577fa8900cee960febb45e3), [bdrive-ui#919b941](https://github.com/BenjiThatFoxGuy/bdrive-ui/commit/919b9415923daed23d42db05e63109926b4712e0), [bdrive-ui#7c20baa](https://github.com/BenjiThatFoxGuy/bdrive-ui/commit/7c20baaa3e127bf35cbbe25ec446e369b29036db))
 
-- **Added: folder thumbnails.** Give a folder a cover image by choosing one, or by naming it `cover`, `folder`, `poster` and so on. Chosen images are also written into the folder, so rclone mounts and media servers see them. ([bdrive#8d6f954](https://github.com/BenjiThatFoxGuy/bdrive/commit/8d6f954), [bdrive-ui#f1e113d](https://github.com/BenjiThatFoxGuy/bdrive-ui/commit/f1e113d))
+- **Added: folder thumbnails.** Give a folder a cover image by choosing one, or by naming it `cover`, `folder`, `poster` and so on. Chosen images are also written into the folder, so bclone mounts and media servers see them. ([bdrive#8d6f954](https://github.com/BenjiThatFoxGuy/bdrive/commit/8d6f954), [bdrive-ui#f1e113d](https://github.com/BenjiThatFoxGuy/bdrive-ui/commit/f1e113d))
 
 - **Added: starred files.** Upstream once had this half-finished, with no way to star a file short of editing the database, and then dropped both the table and the Starred tab. BDrive brought it back: star files from the UI, find them in their own view and filter search by them. ([bdrive#65fe117](https://github.com/BenjiThatFoxGuy/bdrive/commit/65fe117), [bdrive-ui#61b9fce](https://github.com/BenjiThatFoxGuy/bdrive-ui/commit/61b9fce))
 
@@ -80,7 +84,7 @@ This section tracks functional changes made in this fork relative to [tgdrive/te
 
 - **Added: bot token cleanup.** One button finds and removes dead bot tokens, and keeps the ones that only failed temporarily. ([bdrive#8fb8e1f](https://github.com/BenjiThatFoxGuy/bdrive/commit/8fb8e1f), [bdrive-ui#3a30732](https://github.com/BenjiThatFoxGuy/bdrive-ui/commit/3a30732))
 
-- **Added: API keys.** Use a key in place of a session token (rclone, OpenList and so on), with best-effort compatibility. Unlike session tokens, keys are stable and don't expire, so revoke any you think has leaked. ([bdrive#93f6048](https://github.com/BenjiThatFoxGuy/bdrive/commit/93f6048), [bdrive-ui#d6be86a](https://github.com/BenjiThatFoxGuy/bdrive-ui/commit/d6be86a))
+- **Added: API keys.** Use a key in place of a session token (bclone, OpenList and so on), with best-effort compatibility. Unlike session tokens, keys are stable and don't expire, so revoke any you think has leaked. ([bdrive#93f6048](https://github.com/BenjiThatFoxGuy/bdrive/commit/93f6048), [bdrive-ui#d6be86a](https://github.com/BenjiThatFoxGuy/bdrive-ui/commit/d6be86a))
 
 ### Fixes to Teldrive's own bugs
 
