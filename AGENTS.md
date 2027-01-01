@@ -91,6 +91,10 @@ Whenever a release is tagged, bring the "Improvements Over Upstream Teldrive" se
 - List a fix only when the bug is in upstream's own code. If in doubt, leave it out or ask.
 - Describe what a user gets. No config flags, endpoints or implementation history.
 
-### bdrive-docs, after user-facing changes
-Whenever a change fixes a bug, ships a feature, or alters behavior a user would notice (backend in this repo, or frontend in `bdrive-ui`):
-- **bdrive-docs:** Check whether `bdrive-docs` content (setup guides, feature docs, etc.) needs a matching update. Editing markdown/content there is in scope for this workflow. Building or deploying `bdrive-docs` is not — that is handled by a separate session with deploy credentials, so leave build/deploy/push steps to them unless explicitly told otherwise.
+### bdrive-docs, when tagging a release
+Keep `bdrive-docs` in step with what is tagged: every tagged feature, with how to configure and use it, in a PR for review.
+- Only document tagged work. The one thing that may run ahead is the API contract (`typespec/` and `openapi/`), which has to be merged first so nightlies build.
+- Stick to BDrive itself. Third-party setup, such as reverse proxying the short-link listener, is out unless asked for.
+- Assume technical readers: keys, defaults and behaviour, no hand-holding.
+- bclone still calls its BDrive backend `teldrive`, and `README.md` and the docs say so. Remove those notes once bclone renames it.
+- Take flags and defaults from the released binary (`teldrive run --help`) and use those spellings for config keys.
