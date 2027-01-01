@@ -6,6 +6,14 @@ on:
       - '**'
     tags:
       - '*'
+    # Repo metadata changes nothing in the build. Tag pushes are never path filtered.
+    paths-ignore:
+      - '**.md'
+      - LICENSE
+      - .gitignore
+      - '.claude/**'
+      - '.vscode/**'
+      - '.github/ISSUE_TEMPLATE/**'
   pull_request:
     types: [opened, synchronize, reopened]
   workflow_dispatch:
