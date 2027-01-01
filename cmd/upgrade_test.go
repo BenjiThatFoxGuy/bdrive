@@ -129,3 +129,9 @@ func TestRollbackNeedsAPreviousBinary(t *testing.T) {
 	assert.ErrorContains(t, rollbackBinary(bin), "no previous binary")
 	assert.Equal(t, "one", contents(t, bin))
 }
+
+func TestScriptEnvDropsPowerShellModulePathOnWindows(t *testing.T) {
+	env := []string{"PATH=a", "PSModulePath=b", "psmodulepath=c"}
+	assert.Equal(t, []string{"PATH=a"}, scriptEnv(append([]string(nil), env...), "windows"))
+	assert.Equal(t, env, scriptEnv(env, "linux"))
+}

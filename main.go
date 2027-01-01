@@ -18,6 +18,7 @@ func main() {
 	defer cancel()
 
 	if err := cmd.New().ExecuteContext(ctx); err != nil {
-		panic(err)
+		// cobra has already printed the error.
+		os.Exit(1)
 	}
 }

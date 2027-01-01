@@ -9,6 +9,8 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
+	"strings"
 
 	"github.com/spf13/cobra"
 	"github.com/tgdrive/teldrive/internal/version"
@@ -88,7 +90,7 @@ func runUpgradeScript(cmd *cobra.Command, bin, current string) error {
 	}
 
 	run := exec.CommandContext(cmd.Context(), shell[0], append(shell[1:], path)...)
-	run.Env = append(os.Environ(),
+	run.Env = append(scriptEnv(os.Environ(), runtime.GOOS),
 		"BDRIVE_BIN="+bin,
 		"BDRIVE_VERSION="+current,
 		"BDRIVE_OS="+runtime.GOOS,
@@ -99,6 +101,18 @@ func runUpgradeScript(cmd *cobra.Command, bin, current string) error {
 		return fmt.Errorf("upgrade failed: %w", err)
 	}
 	return nil
+}
+
+// scriptEnv drops PSModulePath on Windows. PowerShell 7 hands its own down, and the
+// Windows PowerShell we start then cannot load Get-FileHash or Expand-Archive.
+func scriptEnv(env []string, goos string) []string {
+	if goos != "windows" {
+		return env
+	}
+	return slices.DeleteFunc(env, func(entry string) bool {
+		name, _, _ := strings.Cut(entry, "=")
+		return strings.EqualFold(name, "PSModulePath")
+	})
 }
 
 // rollbackBinary swaps the binary with the kept one, so running it twice rolls forward
