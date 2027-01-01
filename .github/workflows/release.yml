@@ -168,6 +168,9 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          # The tag step compares this commit with main and its tags.
+          fetch-depth: 0
 
       - name: Normalize GHCR owner to lowercase and set PROJECT
         run: |
@@ -218,6 +221,25 @@ jobs:
           if [ "$IS_RELEASE" = true ]; then
             IMAGE_TAGS="$(printf '%s\n%s' "$IMAGE_TAGS" "${IMAGE}:latest")"
           fi
+
+          # A release is also the newest nightly, unless main has buildable changes past it.
+          SKIP=false
+          if [ "$IS_RELEASE" = true ]; then
+            git fetch -q origin main
+            if git merge-base --is-ancestor HEAD origin/main && git diff --quiet HEAD origin/main -- . \
+              ':(exclude,glob)**/*.md' ':(exclude)LICENSE' ':(exclude).gitignore' \
+              ':(exclude).claude' ':(exclude).vscode' ':(exclude).github/ISSUE_TEMPLATE'; then
+              IMAGE_TAGS="$(printf '%s\n%s' "$IMAGE_TAGS" "${IMAGE}:nightly")"
+            fi
+          elif [ "$GITHUB_EVENT_NAME" = "push" ] && [ "$TAG" = "nightly" ]; then
+            # Once this commit is tagged, the tag build owns nightly: this one would overwrite it
+            # with a pre-release version string. UI and docs dispatches still publish.
+            REMOTE_TAGS="$(git ls-remote --tags origin)"
+            if grep -q "^$(git rev-parse HEAD)" <<< "$REMOTE_TAGS"; then
+              SKIP=true
+            fi
+          fi
+          echo "skip=$SKIP" >> "$GITHUB_OUTPUT"
           echo "image_tags<<EOF" >> "$GITHUB_OUTPUT"
           echo "$IMAGE_TAGS" >> "$GITHUB_OUTPUT"
           echo "EOF" >> "$GITHUB_OUTPUT"
@@ -230,6 +252,7 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Build and push image to GHCR
+        if: steps.tag.outputs.skip != 'true'
         uses: docker/build-push-action@v5
         with:
           context: .
