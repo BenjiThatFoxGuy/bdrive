@@ -96,4 +96,5 @@ Keep `bdrive-docs` in step with what is tagged: every tagged feature, with how t
 - Only document tagged work. The one thing that may run ahead is the API contract (`typespec/` and `openapi/`), which has to be merged first so nightlies build.
 - Stick to BDrive itself. Third-party setup, such as reverse proxying the short-link listener, is out unless asked for.
 - Assume technical readers: keys, defaults and behaviour, no hand-holding.
+- bclone still calls its BDrive backend `teldrive`, and `README.md` and the docs say so. Remove those notes once bclone renames it.
 - Take flags and defaults from the released binary (`teldrive run --help`) and use those spellings for config keys.

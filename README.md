@@ -19,6 +19,7 @@ BDrive is a powerful utility that enables you to organise your telegram files an
 
 > [!WARNING]
 > Use [bclone](https://github.com/BenjiThatFoxGuy/bclone) with BDrive. It is the only client guaranteed to be fully compatible with BDrive's changes.
+> bclone still calls BDrive `teldrive`, so use its `teldrive` backend, which is now specific to BDrive.
 > OpenList has seemed to work fine so far, but with the deduplication and local file caching changes that is no longer as certain. A fork of OpenList, to bring compatibility up to spec and add some opinionated changes, is planned (TBD).
 
 > [!IMPORTANT]
