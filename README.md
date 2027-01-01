@@ -24,7 +24,7 @@ Visit https://bdrive-docs.pages.dev for setting up BDrive.
 
 ## Improvements Over Upstream Teldrive
 
-This section tracks functional changes made in this fork relative to [tgdrive/teldrive](https://github.com/tgdrive/teldrive) 1.8.3, the version BDrive is forked from. Upstream has since been rewritten as 2.x, which has its own take on some of these (such as PDF.js previews, comic reading and API keys). This is distinct from the "Advantages Over Alternative Solutions" section above, which compares BDrive to unrelated third-party tools.
+This section tracks functional changes made in this fork relative to [tgdrive/teldrive](https://github.com/tgdrive/teldrive) 1.8.3, the version BDrive is forked from. Upstream has since been rewritten as 2.x, which has its own take on some of these (such as PDF.js previews, comic reading and API keys). BDrive stays a hard fork of the 1.x line, much like the many projects that carry on as `-legacy` after a rewrite, and future fixes made in 2.x may be backported to it. This is distinct from the "Advantages Over Alternative Solutions" section above, which compares BDrive to unrelated third-party tools.
 
 ### Uploads and data safety
 
@@ -42,7 +42,7 @@ This section tracks functional changes made in this fork relative to [tgdrive/te
 
 ### Browsing, downloading and sharing
 
-- **Added: "Download as Zip" as a multi-download alternative.** Download multiple files or whole folders as a single zip, from your own drive or from a share. The server streams it, so the archive is never buffered in memory. This also avoids Firefox and Safari blocking batches of separate downloads. ([bdrive#54ccb53](https://github.com/BenjiThatFoxGuy/bdrive/commit/54ccb53c8b382d44b910164071b0a95540df4e34), [bdrive-ui#599cd66](https://github.com/BenjiThatFoxGuy/bdrive-ui/commit/599cd66e15b39c24c471e5f02d3e2e3809828828))
+- **Added: "Download as Zip".** Download multiple files or whole folders as a single zip, from your own drive or from a share. The server streams it, so the archive is never buffered in memory. ([bdrive#54ccb53](https://github.com/BenjiThatFoxGuy/bdrive/commit/54ccb53c8b382d44b910164071b0a95540df4e34), [bdrive-ui#599cd66](https://github.com/BenjiThatFoxGuy/bdrive-ui/commit/599cd66e15b39c24c471e5f02d3e2e3809828828))
 
 - **Added: short share links.** Shares can have short custom codes, each with its own direct-link and zip policy, optionally served from a separate short domain. ([bdrive#2c58f51](https://github.com/BenjiThatFoxGuy/bdrive/commit/2c58f51), [bdrive-ui#abab7e4](https://github.com/BenjiThatFoxGuy/bdrive-ui/commit/abab7e4))
 
@@ -50,7 +50,9 @@ This section tracks functional changes made in this fork relative to [tgdrive/te
 
 - **Added: folder thumbnails.** Give a folder a cover image by choosing one, or by naming it `cover`, `folder`, `poster` and so on. Chosen images are also written into the folder, so rclone mounts and media servers see them. ([bdrive#8d6f954](https://github.com/BenjiThatFoxGuy/bdrive/commit/8d6f954), [bdrive-ui#f1e113d](https://github.com/BenjiThatFoxGuy/bdrive-ui/commit/f1e113d))
 
-- **Added: starred files and open in new tab.** Star files to find them in their own view or filter search by them, and open files or folders in new browser tabs. ([bdrive#65fe117](https://github.com/BenjiThatFoxGuy/bdrive/commit/65fe117), [bdrive-ui#61b9fce](https://github.com/BenjiThatFoxGuy/bdrive-ui/commit/61b9fce), [bdrive-ui#b924ff2](https://github.com/BenjiThatFoxGuy/bdrive-ui/commit/b924ff2))
+- **Added: starred files.** Upstream once had this half-finished, with no way to star a file short of editing the database, and then dropped both the table and the Starred tab. BDrive brought it back: star files from the UI, find them in their own view and filter search by them. ([bdrive#65fe117](https://github.com/BenjiThatFoxGuy/bdrive/commit/65fe117), [bdrive-ui#61b9fce](https://github.com/BenjiThatFoxGuy/bdrive-ui/commit/61b9fce))
+
+- **Added: open in new tab.** Open files and folders in new browser tabs. ([bdrive-ui#b924ff2](https://github.com/BenjiThatFoxGuy/bdrive-ui/commit/b924ff2))
 
 - **Added: encrypt or decrypt existing files.** Right-click files to encrypt or decrypt them in place, including in bulk. ([bdrive#dfb2749](https://github.com/BenjiThatFoxGuy/bdrive/commit/dfb2749), [bdrive-ui#fd32818](https://github.com/BenjiThatFoxGuy/bdrive-ui/commit/fd32818))
 
@@ -88,10 +90,6 @@ This section tracks functional changes made in this fork relative to [tgdrive/te
 
 - **Fixed: incomplete uploads could be saved as files.** A file could be created from a partial upload, leaving it unreadable. The server now checks that every part is there first. ([bdrive#e91ac61](https://github.com/BenjiThatFoxGuy/bdrive/commit/e91ac61))
 
-- **Fixed: upload sessions weren't limited to their owner.** Looking up or deleting an upload session is now restricted to the user who created it. ([bdrive#0c02702](https://github.com/BenjiThatFoxGuy/bdrive/commit/0c02702))
-
-- **Fixed: password-protected and expired shares.** Images and videos in password-protected shares now load, and an expired share no longer stays open from cache. ([bdrive#11a38c0](https://github.com/BenjiThatFoxGuy/bdrive/commit/11a38c0), [bdrive-ui#2ee3fb7](https://github.com/BenjiThatFoxGuy/bdrive-ui/commit/2ee3fb7))
-
 - **Fixed: failed upload parts counted as done.** The web UI now retries a failed part instead of treating it as uploaded. ([bdrive-ui#d1b9edb](https://github.com/BenjiThatFoxGuy/bdrive-ui/commit/d1b9edb))
 
 - **Fixed: phones.** Tapping, long-press and the menus work on Android and iOS. ([bdrive-ui#663d3ea](https://github.com/BenjiThatFoxGuy/bdrive-ui/commit/663d3ea), [bdrive-ui#549eddf](https://github.com/BenjiThatFoxGuy/bdrive-ui/commit/549eddf))
@@ -99,8 +97,6 @@ This section tracks functional changes made in this fork relative to [tgdrive/te
 - **Fixed: crashes when Telegram clients can't be created.** With NTP enabled, an unreachable time server could crash requests. The server now falls back to the system clock. ([bdrive#4e51f10](https://github.com/BenjiThatFoxGuy/bdrive/commit/4e51f10))
 
 - **Fixed: share links ignored sorting.** Sort, order and limit in a share URL now apply to the list. ([bdrive-ui#6851bf4](https://github.com/BenjiThatFoxGuy/bdrive-ui/commit/6851bf4), fixes [tgdrive/teldrive#568](https://github.com/tgdrive/teldrive/issues/568))
-
-- **Fixed: downloading multiple selected files only downloaded the last one.** Selecting several files and downloading them now saves every one. ([bdrive-ui#b9f6a30](https://github.com/BenjiThatFoxGuy/bdrive-ui/commit/b9f6a30ffe2426860d2b7c408b30e2b89cd0c1a1))
 
 - **Fixed: video player forced 16:9.** Videos now keep their own aspect ratio instead of being stretched. ([bdrive-ui#e2b31f1](https://github.com/BenjiThatFoxGuy/bdrive-ui/commit/e2b31f18fb295d8dd69cbc360ba996753d1655f7), fixes [tgdrive/teldrive#577](https://github.com/tgdrive/teldrive/issues/577))
 
