@@ -10,7 +10,12 @@ Notable changes in BDrive. Releases with nothing notable are left out.
 
 ### Changed
 
+- A tagged release is also published as the `nightly` image. ([bdrive#820cdc5](https://github.com/BenjiThatFoxGuy/bdrive/commit/820cdc5))
 - `teldrive upgrade` no longer runs a downloaded script: it verifies the release checksum and keeps one previous binary. ([bdrive#a733cec](https://github.com/BenjiThatFoxGuy/bdrive/commit/a733cec), [bdrive#517cdd0](https://github.com/BenjiThatFoxGuy/bdrive/commit/517cdd0))
+
+### Fixed
+
+- The info tab shows the full server version and links to it. ([bdrive-ui#1842508](https://github.com/BenjiThatFoxGuy/bdrive-ui/commit/1842508))
 
 ### Upgrade notes
 
